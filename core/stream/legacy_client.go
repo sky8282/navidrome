@@ -63,7 +63,7 @@ func (s *deciderService) ResolveRequest(ctx context.Context, mf *model.MediaFile
 	var req Request
 	req.Offset = offset
 
-	if reqFormat == "raw" {
+	if mf.IsVideo() || reqFormat == "raw" {
 		req.Format = "raw"
 		return req
 	}
@@ -95,6 +95,9 @@ func (s *deciderService) ResolveRequest(ctx context.Context, mf *model.MediaFile
 // ResolveClientRequest resolves a stream request for a client that declared its own direct play
 // and transcoding profiles, falling back to raw when none fits.
 func (s *deciderService) ResolveClientRequest(ctx context.Context, mf *model.MediaFile, clientInfo *ClientInfo, offset int) Request {
+	if mf.IsVideo() {
+		return Request{Format: "raw", Offset: offset}
+	}
 	if req, ok := s.resolve(ctx, mf, clientInfo, offset); ok {
 		return req
 	}

@@ -226,6 +226,10 @@ func (r *resolver) resolveAlbum(ctx context.Context, albumID string) (resolution
 				return res, nil
 			}
 		case pattern == externalCandidate:
+			if al.Name == model.MVVirtualAlbumName {
+				chain.record(pattern, OutcomeSkipped, "virtual MV album")
+				continue
+			}
 			if rd, name, err := r.fetchExternalAlbum(ctx, *al); rd != nil {
 				return resolution{reader: rd, source: ExternalPrefix + name}, nil
 			} else if err != nil {
@@ -466,7 +470,7 @@ func (r *resolver) resolveMediaFile(ctx context.Context, id string) (resolution,
 	case !conf.Server().EnableMediaFileCoverArt:
 		chain.record("embedded", OutcomeSkipped, "EnableMediaFileCoverArt is off")
 		return resolution{}, nil
-	case !mf.HasCoverArt:
+	case !mf.HasCoverArt && !mf.IsVideo():
 		chain.record("embedded", OutcomeMiss, "the track has no embedded cover art")
 		return resolution{}, nil
 	}
@@ -474,7 +478,7 @@ func (r *resolver) resolveMediaFile(ctx context.Context, id string) (resolution,
 	if err != nil {
 		return resolution{}, err
 	}
-	res, ok := resolveEmbedded(ctx, lib, r.ffmpeg, mf.Path)
+	res, ok := resolveEmbeddedWithDuration(ctx, lib, r.ffmpeg, mf.Path, mf.Duration)
 	if res, ok = chain.try("embedded", res, ok); ok {
 		return res, nil
 	}
@@ -526,15 +530,23 @@ func classifyPlaylistImage(imageURL string) (localPath string, remote *url.URL) 
 }
 
 func resolveEmbedded(ctx context.Context, lib libraryView, ffm ffmpeg.FFmpeg, embedRel string) (resolution, bool) {
+	return resolveEmbeddedWithDuration(ctx, lib, ffm, embedRel, 0)
+}
+
+func resolveEmbeddedWithDuration(ctx context.Context, lib libraryView, ffm ffmpeg.FFmpeg, embedRel string, duration float32) (resolution, bool) {
 	if embedRel == "" {
 		return resolution{}, false
 	}
 	abs := lib.Abs(embedRel)
-	// Stat before extracting: an edit landing in between must leave refMtime older than the bytes,
-	// so the serve-time mtime check re-resolves instead of trusting stale bytes.
 	refMtime := mtimeViaFS(lib.FS, embedRel)
+	var sources []sourceFunc
+	if model.IsVideoFile(embedRel) {
+		sources = []sourceFunc{fromFFmpegTag(ctx, ffm, abs), fromFFmpegVideoFrame(ctx, ffm, abs, duration)}
+	} else {
+		sources = []sourceFunc{fromTag(ctx, lib.FS, embedRel), fromFFmpegTag(ctx, ffm, abs)}
+	}
 	var unreadable bool
-	for _, sf := range []sourceFunc{fromTag(ctx, lib.FS, embedRel), fromFFmpegTag(ctx, ffm, abs)} {
+	for _, sf := range sources {
 		r, _, err := sf()
 		if r != nil {
 			return resolution{reader: r, source: "embedded", sourcePath: abs, refMtime: refMtime}, true

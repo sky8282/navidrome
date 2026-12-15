@@ -170,6 +170,8 @@ func loadDir(ctx context.Context, job *scanJob, dirPath string, checker *IgnoreC
 			switch {
 			case model.IsAudioFile(name):
 				folder.audioFiles[entry.Name()] = entry
+			case model.IsVideoFile(name):
+				folder.videoFiles[entry.Name()] = entry
 			case model.IsValidPlaylist(name):
 				folder.playlistFiles[entry.Name()] = entry
 			case model.IsImageFile(name):

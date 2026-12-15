@@ -24,6 +24,11 @@ func IsImageFile(filePath string) bool {
 	return strings.HasPrefix(mime.TypeByExtension(extension), "image/")
 }
 
+func IsVideoFile(filePath string) bool {
+	extension := filepath.Ext(filePath)
+	return strings.HasPrefix(mime.TypeByExtension(extension), "video/")
+}
+
 func IsValidPlaylist(filePath string) bool {
 	extension := strings.ToLower(filepath.Ext(filePath))
 	return extension == ".m3u" || extension == ".m3u8" || extension == ".nsp"

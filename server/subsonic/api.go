@@ -120,6 +120,8 @@ func (api *Router) routes() http.Handler {
 			h(r, "getArtist", api.GetArtist)
 			h(r, "getAlbum", api.GetAlbum)
 			h(r, "getSong", api.GetSong)
+			h(r, "getVideos", api.GetVideos)
+			h(r, "getVideoInfo", api.GetVideoInfo)
 			h(r, "getAlbumInfo", api.GetAlbumInfo)
 			h(r, "getAlbumInfo2", api.GetAlbumInfo)
 			h(r, "getArtistInfo", api.GetArtistInfo)
@@ -235,7 +237,7 @@ func (api *Router) routes() http.Handler {
 		// Deprecated/Won't implement/Out of scope endpoints
 		h410(r, "search")
 		h410(r, "getChatMessages", "addChatMessage")
-		h410(r, "getVideos", "getVideoInfo", "getCaptions", "hls")
+		h410(r, "getCaptions", "hls")
 	})
 	return r
 }

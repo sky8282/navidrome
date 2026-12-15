@@ -89,3 +89,11 @@ func (ff *MockFFmpeg) Close() error {
 func (ff *MockFFmpeg) IsClosed() bool {
 	return ff.closed.Load()
 }
+
+func (ff *MockFFmpeg) ExtractVideoFrame(context.Context, string, float32) (io.ReadCloser, error) {
+	return nil, nil
+}
+
+func (ff *MockFFmpeg) ProbeMedia(context.Context, string) (*ffmpeg.MediaProbeResult, error) {
+	return &ffmpeg.MediaProbeResult{}, nil
+}

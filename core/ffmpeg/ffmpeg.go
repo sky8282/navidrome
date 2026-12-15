@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,7 +36,6 @@ type TranscodeOptions struct {
 	Duration   float32 // seconds; 0 = unknown. Only used to repair a header ffmpeg piped out unfinished.
 }
 
-// AudioProbeResult contains authoritative audio stream properties from ffprobe.
 type AudioProbeResult struct {
 	Codec      string `json:"codec"`
 	Profile    string `json:"profile,omitempty"`
@@ -45,11 +45,27 @@ type AudioProbeResult struct {
 	Channels   int    `json:"channels"`
 }
 
+type MediaProbeResult struct {
+	Duration   time.Duration
+	BitRate    int
+	SampleRate int
+	BitDepth   int
+	Channels   int
+	Codec      string
+	VideoCodec string
+	Width      int
+	Height     int
+	HasPicture bool
+	Tags       map[string][]string
+}
+
 type FFmpeg interface {
 	Transcode(ctx context.Context, opts TranscodeOptions) (io.ReadCloser, error)
 	ExtractImage(ctx context.Context, path string) (io.ReadCloser, error)
+	ExtractVideoFrame(ctx context.Context, path string, duration float32) (io.ReadCloser, error)
 	ConvertAnimatedImage(ctx context.Context, reader io.Reader, maxSize int, quality int) (io.ReadCloser, error)
 	ProbeAudioStream(ctx context.Context, filePath string) (*AudioProbeResult, error)
+	ProbeMedia(ctx context.Context, filePath string) (*MediaProbeResult, error)
 	CmdPath() (string, error)
 	IsAvailable() bool
 	IsProbeAvailable() bool
@@ -68,6 +84,7 @@ var ErrAnimatedWebPUnsupported = errors.New("ffmpeg lacks libwebp_anim encoder â
 const (
 	extractImageCmd     = "ffmpeg -i %s -map 0:v -map -0:V -vcodec copy -f image2pipe -"
 	probeAudioStreamCmd = "ffprobe -v error -select_streams a:0 -print_format json -show_streams -show_format %s"
+	probeMediaCmd       = "ffprobe -v error -print_format json -show_streams -show_format %s"
 )
 
 type ffmpeg struct{}
@@ -133,6 +150,47 @@ func (e *ffmpeg) ExtractImage(ctx context.Context, path string) (io.ReadCloser, 
 		return nil, err
 	}
 	args := createFFmpegCommand(extractImageCmd, path, 0, 0)
+	return e.start(ctx, args)
+}
+
+func (e *ffmpeg) ExtractVideoFrame(ctx context.Context, path string, duration float32) (io.ReadCloser, error) {
+	cmdPath, err := ffmpegCmd()
+	if err != nil {
+		return nil, err
+	}
+	if err := fileExists(path); err != nil {
+		return nil, err
+	}
+	if duration <= 0 {
+		if p, err := e.ProbeMedia(ctx, path); err == nil {
+			duration = float32(p.Duration.Seconds())
+		}
+	}
+	var seek float64
+	if duration > 2 {
+		seek = float64(duration) * (0.15 + rand.Float64()*0.65) // #nosec G404
+	} else if duration > 0 {
+		seek = float64(duration) * 0.5
+	}
+	filterComplex := "[0:V:0]split=2[bg][fg];" +
+		"[bg]scale=w='if(eq(iw\\,ih)\\,1080\\,1280)':h='if(eq(iw\\,ih)\\,1080\\,720)':force_original_aspect_ratio=increase," +
+		"crop=w='if(eq(iw\\,ih)\\,1080\\,1280)':h='if(eq(iw\\,ih)\\,1080\\,720)'," +
+		"gblur=sigma=28[bg_out];" +
+		"[fg]scale=w='if(eq(iw\\,ih)\\,1080\\,1280)':h='if(eq(iw\\,ih)\\,1080\\,720)':force_original_aspect_ratio=decrease[fg_out];" +
+		"[bg_out][fg_out]overlay=(W-w)/2:(H-h)/2"
+	args := []string{cmdPath}
+	if seek > 0 {
+		args = append(args, "-ss", strconv.FormatFloat(seek, 'f', 2, 64))
+	}
+	args = append(args,
+		"-i", path,
+		"-filter_complex", filterComplex,
+		"-frames:v", "1",
+		"-f", "image2pipe",
+		"-vcodec", "mjpeg",
+		"-q:v", "2",
+		"-",
+	)
 	return e.start(ctx, args)
 }
 
@@ -233,18 +291,129 @@ type probeOutput struct {
 }
 
 type probeFormat struct {
-	BitRate string `json:"bit_rate"`
+	BitRate  string            `json:"bit_rate"`
+	Duration string            `json:"duration"`
+	Tags     map[string]string `json:"tags"`
+}
+
+type probeDisposition struct {
+	AttachedPic int `json:"attached_pic"`
 }
 
 type probeStream struct {
-	CodecName        string `json:"codec_name"`
-	CodecType        string `json:"codec_type"`
-	Profile          string `json:"profile"`
-	SampleRate       string `json:"sample_rate"`
-	BitRate          string `json:"bit_rate"`
-	Channels         int    `json:"channels"`
-	BitsPerSample    int    `json:"bits_per_sample"`
-	BitsPerRawSample string `json:"bits_per_raw_sample"`
+	CodecName        string            `json:"codec_name"`
+	CodecType        string            `json:"codec_type"`
+	Profile          string            `json:"profile"`
+	SampleRate       string            `json:"sample_rate"`
+	BitRate          string            `json:"bit_rate"`
+	Channels         int               `json:"channels"`
+	BitsPerSample    int               `json:"bits_per_sample"`
+	BitsPerRawSample string            `json:"bits_per_raw_sample"`
+	Width            int               `json:"width"`
+	Height           int               `json:"height"`
+	Duration         string            `json:"duration"`
+	Disposition      probeDisposition  `json:"disposition"`
+	Tags             map[string]string `json:"tags"`
+}
+
+func (e *ffmpeg) ProbeMedia(ctx context.Context, filePath string) (*MediaProbeResult, error) {
+	if _, err := ffmpegCmd(); err != nil {
+		return nil, err
+	}
+	if err := fileExists(filePath); err != nil {
+		return nil, &ProbeError{Path: filePath, Reason: fileAccessReason(err),
+			NotFound: errors.Is(err, fs.ErrNotExist), err: err}
+	}
+	args := createFFmpegCommand(probeMediaCmd, filePath, 0, 0)
+	log.Trace(ctx, "Executing ffprobe command", "args", args)
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...) // #nosec
+	output, err := cmd.Output()
+	if err != nil {
+		return nil, &ProbeError{Path: filePath, Reason: probeClientReason(err, filePath), err: err}
+	}
+	result, err := parseMediaProbeOutput(output)
+	if err != nil {
+		return nil, &ProbeError{Path: filePath, Reason: err.Error(), err: err}
+	}
+	return result, nil
+}
+
+func parseMediaProbeOutput(data []byte) (*MediaProbeResult, error) {
+	var output probeOutput
+	if err := json.Unmarshal(data, &output); err != nil {
+		return nil, fmt.Errorf("parsing ffprobe output: %w", err)
+	}
+
+	res := &MediaProbeResult{
+		Tags: make(map[string][]string, len(output.Format.Tags)),
+	}
+	for k, v := range output.Format.Tags {
+		if v != "" {
+			res.Tags[strings.ToLower(k)] = []string{v}
+		}
+	}
+	if output.Format.Duration != "" {
+		if secs, err := strconv.ParseFloat(output.Format.Duration, 64); err == nil && secs > 0 {
+			res.Duration = time.Duration(secs * float64(time.Second))
+		}
+	}
+
+	var bestAudio *probeStream
+	var bestAudioBitRate int
+	for i := range output.Streams {
+		s := &output.Streams[i]
+		if res.Duration == 0 && s.Duration != "" {
+			if secs, err := strconv.ParseFloat(s.Duration, 64); err == nil && secs > 0 {
+				res.Duration = time.Duration(secs * float64(time.Second))
+			}
+		}
+		switch s.CodecType {
+		case "video":
+			if s.Disposition.AttachedPic == 1 {
+				res.HasPicture = true
+			} else if res.VideoCodec == "" {
+				res.VideoCodec = s.CodecName
+				res.Width = s.Width
+				res.Height = s.Height
+			}
+		case "audio":
+			bps, _ := strconv.Atoi(s.BitRate)
+			kbps := bps / 1000
+			if bestAudio == nil || s.Channels > bestAudio.Channels || (s.Channels == bestAudio.Channels && kbps > bestAudioBitRate) {
+				bestAudio = s
+				bestAudioBitRate = kbps
+			}
+		}
+	}
+
+	if bestAudio != nil {
+		res.Codec = bestAudio.CodecName
+		if strings.EqualFold(bestAudio.CodecName, "eac3") {
+			prof := strings.ToLower(bestAudio.Profile)
+			if strings.Contains(prof, "atmos") || strings.Contains(prof, "joc") {
+				res.Codec = "eac3joc"
+			}
+		}
+		res.Channels = bestAudio.Channels
+		res.BitRate = bestAudioBitRate
+		bitDepth := bestAudio.BitsPerSample
+		if bitDepth == 0 && bestAudio.BitsPerRawSample != "" {
+			bitDepth, _ = strconv.Atoi(bestAudio.BitsPerRawSample)
+		}
+		res.BitDepth = bitDepth
+		if bestAudio.SampleRate != "" {
+			res.SampleRate, _ = strconv.Atoi(bestAudio.SampleRate)
+		}
+	} else {
+		res.Codec = res.VideoCodec
+	}
+
+	if res.BitRate == 0 && output.Format.BitRate != "" {
+		bps, _ := strconv.Atoi(output.Format.BitRate)
+		res.BitRate = bps / 1000
+	}
+
+	return res, nil
 }
 
 func parseProbeOutput(data []byte) (*AudioProbeResult, error) {

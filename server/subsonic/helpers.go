@@ -232,7 +232,16 @@ func childFromMediaFile(ctx context.Context, mf model.MediaFile) responses.Child
 	child.Created = new(mf.RecentlyAddedAt())
 	child.AlbumId = mf.AlbumID
 	child.ArtistId = mf.ArtistID
-	child.Type = "music"
+	if mf.IsVideo() {
+		child.Type = "video"
+		child.IsVideo = true
+		child.Codec = mf.Codec
+		if child.Genre == "" {
+			child.Genre = "Video"
+		}
+	} else {
+		child.Type = "music"
+	}
 	child.PlayCount = mf.PlayCount
 	if mf.Starred {
 		child.Starred = mf.StarredAt
@@ -242,10 +251,12 @@ func childFromMediaFile(ctx context.Context, mf model.MediaFile) responses.Child
 		child.AverageRating = mf.AverageRating
 	}
 
-	format, _ := getTranscoding(ctx)
-	if mf.Suffix != "" && format != "" && mf.Suffix != format {
-		child.TranscodedSuffix = format
-		child.TranscodedContentType = mime.TypeByExtension("." + format)
+	if !mf.IsVideo() {
+		format, _ := getTranscoding(ctx)
+		if mf.Suffix != "" && format != "" && mf.Suffix != format {
+			child.TranscodedSuffix = format
+			child.TranscodedContentType = mime.TypeByExtension("." + format)
+		}
 	}
 	child.BookmarkPosition = mf.BookmarkPosition
 	child.OpenSubsonicChild = osChildFromMediaFile(ctx, mf)
@@ -264,7 +275,9 @@ func osChildFromMediaFile(ctx context.Context, mf model.MediaFile) *responses.Op
 	child.Comment = mf.Comment
 	child.SortName = sortName(mf.SortTitle, mf.OrderTitle)
 	child.BPM = int32(gg.V(mf.BPM))
-	child.MediaType = responses.MediaTypeSong
+	if !mf.IsVideo() {
+		child.MediaType = responses.MediaTypeSong
+	}
 	child.MusicBrainzId = mf.MbzRecordingID
 	child.Isrc = mf.Tags.Values(model.TagISRC)
 	child.ReplayGain = responses.ReplayGain{

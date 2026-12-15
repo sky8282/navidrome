@@ -109,7 +109,7 @@ func SongsByArtistIDs(artistIds ...string) Options {
 
 func SongsByGenreAndYearRange(genre string, fromYear, toYear int) Options {
 	options := Options{}
-	ff := And{}
+	ff := And{NotEq{"media_file.media_type": model.MediaTypeVideo}}
 	if genre != "" {
 		ff = append(ff, persistence.SongFilters.ByGenreName(genre))
 	}
@@ -166,7 +166,20 @@ func AlbumsByGenre(genre string) Options {
 }
 
 func SongsByGenre(genre string) Options {
-	return addDefaultFilters(Options{Sort: "name", Filters: persistence.SongFilters.ByGenreName(genre)})
+	return addDefaultFilters(Options{
+		Sort: "name",
+		Filters: And{
+			NotEq{"media_file.media_type": model.MediaTypeVideo},
+			persistence.SongFilters.ByGenreName(genre),
+		},
+	})
+}
+
+func Videos() Options {
+	return addDefaultFilters(Options{
+		Sort:    "title",
+		Filters: Eq{"media_file.media_type": model.MediaTypeVideo},
+	})
 }
 
 // ByAlbumID matches media files belonging to any of the given albums.

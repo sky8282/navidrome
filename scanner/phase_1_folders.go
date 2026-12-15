@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"path"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,15 +18,18 @@ import (
 	ppl "github.com/google/go-pipeline/pkg/pipeline"
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/consts"
+	"github.com/navidrome/navidrome/core/ffmpeg"
 	"github.com/navidrome/navidrome/core/lyrics"
 	"github.com/navidrome/navidrome/core/storage"
 	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
+	"github.com/navidrome/navidrome/model/id"
 	"github.com/navidrome/navidrome/model/metadata"
 	"github.com/navidrome/navidrome/utils"
 	"github.com/navidrome/navidrome/utils/pl"
 	"github.com/navidrome/navidrome/utils/slice"
+	"github.com/navidrome/navidrome/utils/str"
 )
 
 func createPhaseFolders(ctx context.Context, state *scanState, ds model.DataStore) *phaseFolders {
@@ -49,7 +55,7 @@ func createPhaseFolders(ctx context.Context, state *scanState, ds model.DataStor
 
 	walkCtx, stopWalk := context.WithCancelCause(ctx)
 	return &phaseFolders{jobs: jobs, ctx: ctx, walkCtx: walkCtx, stopWalk: stopWalk, ds: ds, state: state,
-		imageChanges: &imageChangeCollector{ds: ds}}
+		ff: ffmpeg.New(), imageChanges: &imageChangeCollector{ds: ds}}
 }
 
 type scanJob struct {
@@ -145,10 +151,11 @@ func (j *scanJob) createFolderEntry(path string) *folderEntry {
 type phaseFolders struct {
 	jobs         []*scanJob
 	ds           model.DataStore
-	ctx          context.Context //nolint:containedctx // phase runs under a single scan ctx
-	walkCtx      context.Context //nolint:containedctx // cancelled when a folder fails to persist, so the walk stops early
+	ctx          context.Context //nolint:containedctx
+	walkCtx      context.Context //nolint:containedctx
 	stopWalk     context.CancelCauseFunc
 	state        *scanState
+	ff           ffmpeg.FFmpeg
 	imageChanges *imageChangeCollector
 }
 
@@ -174,7 +181,7 @@ func (p *phaseFolders) producer() ppl.Producer[*folderEntry] {
 				job.numFolders.Add(1)
 				p.state.sendProgress(&ProgressInfo{
 					LibID:     job.lib.ID,
-					FileCount: uint32(len(folder.audioFiles)),
+					FileCount: uint32(len(folder.audioFiles) + len(folder.videoFiles)),
 					Path:      folder.path,
 					Phase:     "1",
 				})
@@ -269,10 +276,31 @@ func (p *phaseFolders) processFolder(entry *folderEntry) (*folderEntry, error) {
 		delete(dbTracks, fullPath)
 	}
 
-	// Remaining dbTracks are tracks that were not found in the FS, so they should be marked as missing
+	videosToImport := make(map[string]fs.DirEntry, len(entry.videoFiles))
+	videoPrev := make(map[string]*model.MediaFile, len(entry.videoFiles))
+	for vfPath, vf := range entry.videoFiles {
+		fullPath := path.Join(entry.path, vfPath)
+		dbTrack, foundInDB := dbTracks[fullPath]
+		if !foundInDB || entry.job.lib.FullScanInProgress || dbTrack.MediaType != model.MediaTypeVideo {
+			videosToImport[fullPath] = vf
+			videoPrev[fullPath] = dbTrack
+		} else {
+			info, err := vf.Info()
+			if err != nil {
+				log.Warn(p.ctx, "Scanner: Error getting file info", "folder", entry.path, "file", vf.Name(), err)
+				p.state.sendWarning(fmt.Sprintf("Error getting file info for %s/%s: %v", entry.path, vf.Name(), err))
+				return entry, nil
+			}
+			if storedTime(info.ModTime()).After(storedTime(dbTrack.UpdatedAt)) || dbTrack.Missing {
+				videosToImport[fullPath] = vf
+				videoPrev[fullPath] = dbTrack
+			}
+		}
+		delete(dbTracks, fullPath)
+	}
+
 	entry.missingTracks = slices.Collect(maps.Values(dbTracks))
 
-	// Load metadata from files that need to be imported
 	if len(filesToImport) > 0 {
 		err = p.loadTagsFromFiles(entry, filesToImport)
 		if err != nil {
@@ -280,7 +308,13 @@ func (p *phaseFolders) processFolder(entry *folderEntry) (*folderEntry, error) {
 			p.state.sendWarning(fmt.Sprintf("Error loading tags from files in %s: %v", entry.path, err))
 			return entry, nil
 		}
+	}
 
+	if len(videosToImport) > 0 {
+		p.loadVideoMetadata(entry, videosToImport, videoPrev)
+	}
+
+	if len(entry.tracks) > 0 {
 		p.createAlbumsFromMediaFiles(entry)
 		p.createArtistsFromMediaFiles(entry)
 	}
@@ -325,6 +359,192 @@ func (p *phaseFolders) loadTagsFromFiles(entry *folderEntry, toImport map[string
 	entry.tracks = tracks
 	entry.tags = slices.Collect(maps.Values(uniqueTags))
 	return nil
+}
+
+type videoFileInfo struct {
+	fs.FileInfo
+}
+
+func (v videoFileInfo) BirthTime() time.Time {
+	return v.ModTime()
+}
+
+func filterValidArtists(values []string) []string {
+	var res []string
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v != "" && v != consts.UnknownArtist {
+			res = append(res, v)
+		}
+	}
+	return res
+}
+
+func deleteTagAliases(raw model.RawTags, tagName model.TagName) {
+	if mapping, ok := model.TagMappings()[tagName]; ok {
+		for _, alias := range mapping.Aliases {
+			delete(raw, alias)
+		}
+	}
+	delete(raw, string(tagName))
+}
+
+func videoFolderFallback(libPath, folderPath string) (string, string) {
+	cleaned := path.Clean(strings.ReplaceAll(folderPath, "\\", "/"))
+	var parts []string
+	if cleaned != "" && cleaned != "." && cleaned != "/" {
+		for seg := range strings.SplitSeq(cleaned, "/") {
+			seg = strings.TrimSpace(seg)
+			if seg != "" && seg != "." {
+				parts = append(parts, seg)
+			}
+		}
+	}
+	switch len(parts) {
+	case 0:
+		base := strings.TrimSpace(filepath.Base(filepath.Clean(libPath)))
+		if base == "" || base == "." || base == string(filepath.Separator) {
+			base = consts.UnknownArtist
+		}
+		return base, model.MVVirtualAlbumName
+	case 1:
+		return parts[0], model.MVVirtualAlbumName
+	default:
+		return parts[len(parts)-2], parts[len(parts)-1]
+	}
+}
+
+func (p *phaseFolders) loadVideoMetadata(entry *folderEntry, videosToImport map[string]fs.DirEntry, videoPrev map[string]*model.MediaFile) {
+	uniqueTags := make(map[string]model.Tag, len(entry.tags)+len(videosToImport))
+	for _, t := range entry.tags {
+		uniqueTags[t.ID] = t
+	}
+
+	for fullPath, vf := range videosToImport {
+		fi, err := vf.Info()
+		if err != nil {
+			log.Warn(p.ctx, "Scanner: Error getting video file info", "file", fullPath, err)
+			continue
+		}
+		absPath := filepath.Join(entry.job.lib.Path, filepath.FromSlash(fullPath))
+		probe, err := p.ff.ProbeMedia(p.ctx, absPath)
+		if err != nil {
+			log.Warn(p.ctx, "Scanner: Error probing video file. Skipping", "file", fullPath, err)
+			p.state.sendWarning(fmt.Sprintf("Error probing video file %s: %v", fullPath, err))
+			continue
+		}
+
+		rawTags := make(model.RawTags, len(probe.Tags)+2)
+		maps.Copy(rawTags, probe.Tags)
+
+		info := metadata.Info{
+			FileInfo: videoFileInfo{FileInfo: fi},
+			Tags:     rawTags,
+			AudioProperties: metadata.AudioProperties{
+				Duration:   probe.Duration,
+				BitRate:    probe.BitRate,
+				BitDepth:   probe.BitDepth,
+				SampleRate: probe.SampleRate,
+				Channels:   probe.Channels,
+				Codec:      probe.Codec,
+			},
+			HasPicture: probe.HasPicture,
+		}
+
+		md := metadata.New(fullPath, info)
+		albumArtists := filterValidArtists(md.Strings(model.TagAlbumArtist))
+		artists := filterValidArtists(md.Strings(model.TagName("artist")))
+		if len(artists) == 0 {
+			artists = filterValidArtists(md.Strings(model.TagName("artists")))
+		}
+
+		albumName := model.MVVirtualAlbumName
+		usedFolderFallback := false
+		if len(albumArtists) == 0 {
+			deleteTagAliases(rawTags, model.TagAlbumArtist)
+			if len(artists) > 0 {
+				rawTags["albumartist"] = artists
+			} else {
+				fallbackArtist, fallbackAlbum := videoFolderFallback(entry.job.lib.Path, entry.path)
+				albumName = fallbackAlbum
+				usedFolderFallback = true
+				deleteTagAliases(rawTags, model.TagName("artist"))
+				deleteTagAliases(rawTags, model.TagName("artists"))
+				rawTags["artist"] = []string{fallbackArtist}
+				rawTags["albumartist"] = []string{fallbackArtist}
+			}
+		}
+		videoTitle := strings.TrimSuffix(path.Base(fullPath), path.Ext(fullPath))
+		if len(albumArtists) == 0 && len(artists) == 0 {
+			_, folderAlbum := videoFolderFallback(entry.job.lib.Path, entry.path)
+			if folderAlbum == model.MVVirtualAlbumName {
+				albumName = model.MVVirtualAlbumName
+			} else {
+				albumName = "(V)" + folderAlbum
+			}
+		}
+		deleteTagAliases(rawTags, model.TagName("title"))
+		deleteTagAliases(rawTags, model.TagName("sorttitle"))
+		rawTags["title"] = []string{videoTitle}
+		deleteTagAliases(rawTags, model.TagName("album"))
+		rawTags["album"] = []string{albumName}
+		deleteTagAliases(rawTags, model.TagName("genre"))
+		rawTags["genre"] = []string{"video"}
+		info.Tags = rawTags
+		md = metadata.New(fullPath, info)
+
+		track := md.ToMediaFile(p.ctx, entry.job.lib, entry.id)
+		if usedFolderFallback {
+			artistID := track.AlbumArtistID
+			if artistID == "" {
+				artistID = track.ArtistID
+			}
+			if artistID != "" {
+				if existing, err := p.ds.Artist().Get(p.ctx, artistID); err == nil && existing != nil && existing.Name != "" && existing.Name != track.AlbumArtist {
+					rawTags["artist"] = []string{existing.Name}
+					rawTags["albumartist"] = []string{existing.Name}
+					info.Tags = rawTags
+					md = metadata.New(fullPath, info)
+					track = md.ToMediaFile(p.ctx, entry.job.lib, entry.id)
+				}
+			}
+		}
+		track.MediaType = model.MediaTypeVideo
+		track.Album = albumName
+		track.SortAlbumName = ""
+		track.OrderAlbumName = str.SanitizeFieldForSortingNoArticle(albumName)
+		track.Compilation = false
+		track.DiscNumber = 1
+		track.DiscSubtitle = ""
+		track.MbzAlbumID = ""
+		track.MbzReleaseGroupID = ""
+		delete(track.Tags, model.TagAlbumVersion)
+		if track.AlbumArtistID == "" {
+			track.AlbumArtistID = track.ArtistID
+		}
+		track.AlbumID = id.NewHash(fmt.Sprintf("%d\\%s\\%s", entry.job.lib.ID, track.AlbumArtistID, albumName))
+		track.PID = id.NewHash("video\\" + track.PID)
+		if prev := videoPrev[fullPath]; prev != nil && strings.HasPrefix(prev.ID, "video_") {
+			track.ID = prev.ID
+		} else {
+			track.ID = "video_" + id.NewHash(fmt.Sprintf("%d\\%s", entry.job.lib.ID, fullPath))
+		}
+
+		entry.tracks = append(entry.tracks, track)
+		for _, t := range track.Tags.FlattenAll() {
+			uniqueTags[t.ID] = t
+		}
+
+		prevAlbumID := track.AlbumID
+		if prev := videoPrev[fullPath]; prev != nil {
+			prevAlbumID = prev.AlbumID
+		}
+		if _, ok := entry.albumIDMap[track.AlbumID]; prevAlbumID != track.AlbumID && !ok {
+			entry.albumIDMap[track.AlbumID] = prevAlbumID
+		}
+	}
+
+	entry.tags = slices.Collect(maps.Values(uniqueTags))
 }
 
 // createAlbumsFromMediaFiles groups the entry's tracks by album ID and creates albums
@@ -522,7 +742,7 @@ func (p *phaseFolders) logFolder(entry *folderEntry) (*folderEntry, error) {
 		logCall = log.Trace
 	}
 	logCall(p.ctx, "Scanner: Completed processing folder",
-		"audioCount", len(entry.audioFiles), "imageCount", len(entry.imageFiles), "plsCount", len(entry.playlistFiles),
+		"audioCount", len(entry.audioFiles), "videoCount", len(entry.videoFiles), "imageCount", len(entry.imageFiles), "plsCount", len(entry.playlistFiles),
 		"elapsed", entry.elapsed.Elapsed(), "tracksMissing", len(entry.missingTracks),
 		"tracksImported", len(entry.tracks), "library", entry.job.lib.Name, consts.Zwsp+"folder", entry.path)
 	return entry, nil

@@ -173,6 +173,7 @@ func (r *clientInfoRequest) validate() error {
 // validMediaTypes only supports songs for now
 var validMediaTypes = []string{
 	"song",
+	"video",
 }
 
 func isValidMediaType(mediaType string) bool {

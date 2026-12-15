@@ -157,3 +157,11 @@ var (
 	_ stream.MediaStreamer = &SpyStreamer{}
 	_ ffmpeg.FFmpeg        = NoopFFmpeg{}
 )
+
+func (NoopFFmpeg) ExtractVideoFrame(context.Context, string, float32) (io.ReadCloser, error) {
+	return nil, nil
+}
+
+func (NoopFFmpeg) ProbeMedia(context.Context, string) (*ffmpeg.MediaProbeResult, error) {
+	return &ffmpeg.MediaProbeResult{}, nil
+}

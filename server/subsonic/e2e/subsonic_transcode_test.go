@@ -189,7 +189,7 @@ var _ = Describe("Transcode Endpoints", Ordered, func() {
 			})
 
 			It("returns error for unsupported mediaType", func() {
-				resp := doPostReq("getTranscodeDecision", mp3OnlyClient, "mediaId", mp3TrackID, "mediaType", "video")
+				resp := doPostReq("getTranscodeDecision", mp3OnlyClient, "mediaId", mp3TrackID, "mediaType", "podcast")
 				Expect(resp.Status).To(Equal(responses.StatusFailed))
 				Expect(resp.Error).ToNot(BeNil())
 				Expect(resp.Error.Code).To(Equal(responses.ErrorGeneric))
@@ -527,7 +527,7 @@ var _ = Describe("Transcode Endpoints", Ordered, func() {
 			})
 
 			It("returns 400 for unsupported mediaType", func() {
-				w := doRawReq("getTranscodeStream", "mediaId", mp3TrackID, "mediaType", "video", "transcodeParams", "some-token")
+				w := doRawReq("getTranscodeStream", "mediaId", mp3TrackID, "mediaType", "invalid", "transcodeParams", "some-token")
 				Expect(w.Code).To(Equal(http.StatusBadRequest))
 			})
 

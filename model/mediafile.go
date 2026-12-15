@@ -62,6 +62,7 @@ type MediaFile struct {
 	ReleaseDate          string   `db:"release_date" json:"releaseDate,omitempty"`
 	Size                 int64    `db:"size" json:"size"`
 	Suffix               string   `db:"suffix" json:"suffix"`
+	MediaType            string   `db:"media_type" json:"mediaType"`
 	Duration             float32  `db:"duration" json:"duration"`
 	BitRate              int      `db:"bit_rate" json:"bitRate"`
 	SampleRate           int      `db:"sample_rate" json:"sampleRate"`
@@ -132,16 +133,24 @@ func appendSuffix(base, suffix string) string {
 	return base + " (" + suffix + ")"
 }
 
+const (
+	MediaTypeAudio     = "audio"
+	MediaTypeVideo     = "video"
+	MVVirtualAlbumName = "*MV视频*"
+)
+
+func (mf MediaFile) IsVideo() bool {
+	return mf.MediaType == MediaTypeVideo
+}
+
 func (mf MediaFile) ContentType() string {
 	return mime.TypeByExtension("." + mf.Suffix)
 }
 
 func (mf MediaFile) CoverArtID() ArtworkID {
-	// If it has a cover art, return it (if feature is disabled, skip)
-	if mf.HasCoverArt && conf.Server().EnableMediaFileCoverArt {
+	if (mf.HasCoverArt || mf.IsVideo()) && conf.Server().EnableMediaFileCoverArt {
 		return artworkIDFromMediaFile(mf)
 	}
-	// Otherwise fallback to disc (if available) or album cover
 	return mf.DiscCoverArtID()
 }
 
@@ -343,6 +352,7 @@ func (mfs MediaFiles) ToAlbum() Album {
 	a.Missing = true
 	embedArtPath := ""
 	embedArtDisc := 0
+	fallbackVideoPath := ""
 	for _, m := range mfs {
 		// We assume these attributes are all the same for all songs in an album
 		a.ID = m.AlbumID
@@ -379,8 +389,10 @@ func (mfs MediaFiles) ToAlbum() Album {
 		tags = append(tags, m.Tags.FlattenAll()...)
 		a.Participants.Merge(m.Participants)
 
-		// Find the MediaFile with cover art and the lowest disc number to use for album cover
 		embedArtPath, embedArtDisc = firstArtPath(embedArtPath, embedArtDisc, m)
+		if fallbackVideoPath == "" && m.IsVideo() {
+			fallbackVideoPath = m.Path
+		}
 
 		if m.ExplicitStatus == "c" && a.ExplicitStatus != "e" {
 			a.ExplicitStatus = "c"
@@ -394,6 +406,9 @@ func (mfs MediaFiles) ToAlbum() Album {
 		a.Missing = a.Missing && m.Missing
 	}
 
+	if embedArtPath == "" {
+		embedArtPath = fallbackVideoPath
+	}
 	a.EmbedArtPath = embedArtPath
 	a.SetTags(tags)
 	a.FolderIDs = slice.Unique(slice.Map(mfs, func(m MediaFile) string { return m.FolderID }))

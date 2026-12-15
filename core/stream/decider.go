@@ -43,6 +43,11 @@ func (s *deciderService) MakeDecision(ctx context.Context, mf *model.MediaFile, 
 		MediaID:         mf.ID,
 		SourceUpdatedAt: mf.UpdatedAt,
 	}
+	if mf.IsVideo() {
+		decision.SourceStream = buildSourceStream(mf, nil)
+		decision.CanDirectPlay = true
+		return decision, nil
+	}
 
 	var probe *ffmpeg.AudioProbeResult
 	if !opts.SkipProbe {

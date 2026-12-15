@@ -19,6 +19,7 @@ func (md Metadata) ToMediaFile(ctx context.Context, lib model.Library, folderID 
 	mf := model.MediaFile{
 		LibraryID: lib.ID,
 		FolderID:  folderID,
+		MediaType: model.MediaTypeAudio,
 		Tags:      maps.Clone(md.tags),
 	}
 

@@ -22,6 +22,7 @@ func newFolderEntry(job *scanJob, id, path string, info model.FolderUpdateInfo) 
 		job:                 job,
 		path:                path,
 		audioFiles:          make(map[string]fs.DirEntry),
+		videoFiles:          make(map[string]fs.DirEntry),
 		imageFiles:          make(map[string]fs.DirEntry),
 		playlistFiles:       make(map[string]fs.DirEntry),
 		lyricsFiles:         make(map[string]fs.DirEntry),
@@ -37,11 +38,12 @@ func newFolderEntry(job *scanJob, id, path string, info model.FolderUpdateInfo) 
 type folderEntry struct {
 	job             *scanJob
 	elapsed         chrono.Meter
-	path            string    // Relative to the library root
-	id              string    // DB ID
-	modTime         time.Time // From FS
-	updTime         time.Time // from DB
+	path            string
+	id              string
+	modTime         time.Time
+	updTime         time.Time
 	audioFiles      map[string]fs.DirEntry
+	videoFiles      map[string]fs.DirEntry
 	imageFiles      map[string]fs.DirEntry
 	playlistFiles   map[string]fs.DirEntry
 	lyricsFiles     map[string]fs.DirEntry
@@ -60,7 +62,7 @@ type folderEntry struct {
 }
 
 func (f *folderEntry) hasNoFiles() bool {
-	return len(f.audioFiles) == 0 && len(f.imageFiles) == 0 && len(f.playlistFiles) == 0
+	return len(f.audioFiles) == 0 && len(f.videoFiles) == 0 && len(f.imageFiles) == 0 && len(f.playlistFiles) == 0
 }
 
 func (f *folderEntry) isEmpty() bool {
@@ -101,7 +103,7 @@ func storedTime(t time.Time) time.Time {
 
 func (f *folderEntry) toFolder() *model.Folder {
 	folder := model.NewFolder(f.job.lib, f.path)
-	folder.NumAudioFiles = len(f.audioFiles)
+	folder.NumAudioFiles = len(f.audioFiles) + len(f.videoFiles)
 	if playlists.InPath(*folder) {
 		folder.NumPlaylists = len(f.playlistFiles)
 	}
@@ -124,7 +126,7 @@ func (f *folderEntry) hash() string {
 
 	// Size and modtime catch a content edit even when the folder's mtime is preserved (rsync -a)
 	// or the edited file is not the newest one in the folder.
-	for _, files := range []map[string]fs.DirEntry{f.audioFiles, f.imageFiles, f.playlistFiles, f.lyricsFiles} {
+	for _, files := range []map[string]fs.DirEntry{f.audioFiles, f.videoFiles, f.imageFiles, f.playlistFiles, f.lyricsFiles} {
 		for _, key := range slices.Sorted(maps.Keys(files)) {
 			_, _ = io.WriteString(h, key)
 			if info, err := files[key].Info(); err == nil {

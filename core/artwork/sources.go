@@ -145,6 +145,25 @@ func fromFFmpegTag(ctx context.Context, ffmpeg ffmpeg.FFmpeg, path string) sourc
 	}
 }
 
+func fromFFmpegVideoFrame(ctx context.Context, ffm ffmpeg.FFmpeg, path string, duration float32) sourceFunc {
+	return func() (io.ReadCloser, string, error) {
+		if path == "" {
+			return nil, "", nil
+		}
+		r, err := ffm.ExtractVideoFrame(ctx, path, duration)
+		if err != nil {
+			return nil, "", err
+		}
+		buf := make([]byte, 1)
+		n, err := r.Read(buf)
+		if n == 0 || err != nil {
+			r.Close()
+			return nil, "", fmt.Errorf("ffmpeg produced no video frame for %s: %w", path, err)
+		}
+		return readCloser{Reader: io.MultiReader(bytes.NewReader(buf[:n]), r), Closer: r}, path, nil
+	}
+}
+
 // readCloser combines a Reader and a Closer into an io.ReadCloser.
 type readCloser struct {
 	io.Reader

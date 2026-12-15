@@ -31,6 +31,8 @@ type Subsonic struct {
 	Starred2      *Starred2          `xml:"starred2,omitempty"                            json:"starred2,omitempty"`
 	NowPlaying    *NowPlaying        `xml:"nowPlaying,omitempty"                          json:"nowPlaying,omitempty"`
 	Song          *Child             `xml:"song,omitempty"                                json:"song,omitempty"`
+	Videos        *Videos            `xml:"videos,omitempty"                              json:"videos,omitempty"`
+	VideoInfo     *VideoInfo         `xml:"videoInfo,omitempty"                           json:"videoInfo,omitempty"`
 	RandomSongs   *Songs             `xml:"randomSongs,omitempty"                         json:"randomSongs,omitempty"`
 	SongsByGenre  *Songs             `xml:"songsByGenre,omitempty"                        json:"songsByGenre,omitempty"`
 	Genres        *Genres            `xml:"genres,omitempty"                              json:"genres,omitempty"`
@@ -130,6 +132,7 @@ type MediaType string
 
 const (
 	MediaTypeSong   MediaType = "song"
+	MediaTypeVideo  MediaType = "video"
 	MediaTypeAlbum  MediaType = "album"
 	MediaTypeArtist MediaType = "artist"
 )
@@ -165,6 +168,7 @@ type Child struct {
 	AverageRating         float64    `xml:"averageRating,attr,omitempty"            json:"averageRating,omitempty"`
 	SongCount             int32      `xml:"songCount,attr,omitempty"                json:"songCount,omitempty"`
 	IsVideo               bool       `xml:"isVideo,attr,omitempty"                  json:"isVideo,omitempty"`
+	Codec                 string     `xml:"codec,attr,omitempty"                    json:"codec,omitempty"`
 	BookmarkPosition      int64      `xml:"bookmarkPosition,attr,omitempty"         json:"bookmarkPosition,omitempty"`
 	*OpenSubsonicChild    `xml:",omitempty" json:",omitempty"`
 }
@@ -198,6 +202,14 @@ type OpenSubsonicChild struct {
 
 type Songs struct {
 	Songs []Child `xml:"song"                              json:"song,omitempty"`
+}
+
+type Videos struct {
+	Video []Child `xml:"video"                             json:"video,omitempty"`
+}
+
+type VideoInfo struct {
+	Id string `xml:"id,attr"                           json:"id"`
 }
 
 type Directory struct {
