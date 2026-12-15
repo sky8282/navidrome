@@ -621,6 +621,8 @@ jobs:
     name: Package/Release
     needs: [build, msi]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       package_list: ${{ steps.set-package-list.outputs.package_list }}
     steps:
@@ -639,15 +641,29 @@ jobs:
 
       - name: Set RELEASE_FLAGS for snapshot releases
         if: env.IS_RELEASE == 'false'
-        run: echo 'RELEASE_FLAGS=--skip=publish --snapshot' >> $GITHUB_ENV
+        run: echo 'RELEASE_FLAGS=--snapshot' >> $GITHUB_ENV
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
           version: '2.16.0'
-          args: "release --clean -f release/goreleaser.yml ${{ env.RELEASE_FLAGS }}"
+          args: "release --clean --skip=publish -f release/goreleaser.yml ${{ env.RELEASE_FLAGS }}"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish to GitHub Releases
+        if: env.IS_RELEASE == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.deb
+            dist/*.rpm
+            dist/*.apk
+            dist/*checksums*.txt
+            binaries/*.msi
 
       - name: Remove build artifacts
         run: |
