@@ -19,12 +19,6 @@ music collection from any browser or mobile device. It's like your personal Spot
 Please use [releases](https://github.com/navidrome/navidrome/releases) instead of 
 the `master` branch in order to get a stable set of binaries.
 
-<img width="2152" height="2150" alt="QQ20261217-095826@2x" src="https://github.com/user-attachments/assets/0763c97b-5926-474f-bb14-b6c9e930ce6c" />
-<img width="3246" height="2222" alt="QQ20261217-100009@2x" src="https://github.com/user-attachments/assets/ad40175d-d5ee-4c26-b52d-ccb2a5bc6a98" />
-<img width="3258" height="2248" alt="QQ20261217-100207@2x" src="https://github.com/user-attachments/assets/b7191145-e2b0-470f-966b-d778fef9bb51" />
-<img width="3258" height="2248" alt="QQ20261217-100102@2x" src="https://github.com/user-attachments/assets/e98a10ec-b707-444e-bd19-bf78b4d3b5a4" />
-
-
 ## [Check out our Live Demo!](https://www.navidrome.org/demo/)
 
 __Any feedback is welcome!__ If you find a bug, please file a [GitHub issue](https://github.com/navidrome/navidrome/issues/new/choose). 

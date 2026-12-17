@@ -172,19 +172,14 @@ func (e *ffmpeg) ExtractVideoFrame(ctx context.Context, path string, duration fl
 	} else if duration > 0 {
 		seek = float64(duration) * 0.5
 	}
-	filterComplex := "[0:V:0]split=2[bg][fg];" +
-		"[bg]scale=w='if(eq(iw\\,ih)\\,1080\\,1280)':h='if(eq(iw\\,ih)\\,1080\\,720)':force_original_aspect_ratio=increase," +
-		"crop=w='if(eq(iw\\,ih)\\,1080\\,1280)':h='if(eq(iw\\,ih)\\,1080\\,720)'," +
-		"gblur=sigma=28[bg_out];" +
-		"[fg]scale=w='if(eq(iw\\,ih)\\,1080\\,1280)':h='if(eq(iw\\,ih)\\,1080\\,720)':force_original_aspect_ratio=decrease[fg_out];" +
-		"[bg_out][fg_out]overlay=(W-w)/2:(H-h)/2"
 	args := []string{cmdPath}
 	if seek > 0 {
 		args = append(args, "-ss", strconv.FormatFloat(seek, 'f', 2, 64))
 	}
 	args = append(args,
 		"-i", path,
-		"-filter_complex", filterComplex,
+		"-map", "0:V:0",
+		"-vf", "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease",
 		"-frames:v", "1",
 		"-f", "image2pipe",
 		"-vcodec", "mjpeg",

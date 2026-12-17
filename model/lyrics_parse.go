@@ -68,14 +68,14 @@ func parseFirstMatch(ctx context.Context, sniff bool, lang string, contents []by
 }
 
 func plainLRC(lang string, contents []byte) (LyricList, error) {
-	lyric, err := parseLRC(lang, string(contents))
+	list, err := parseLRCList(lang, string(contents))
 	if err != nil {
 		return nil, fmt.Errorf("parsing lyrics: %w", err)
 	}
-	if lyric == nil || lyric.IsEmpty() {
+	if len(list) == 0 || list[0].IsEmpty() {
 		return nil, nil
 	}
-	return LyricList{*lyric}, nil
+	return list, nil
 }
 
 func stripBOM(contents []byte) []byte {

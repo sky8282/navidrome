@@ -142,10 +142,12 @@ func (api *Router) GetLyricsBySongId(r *http.Request) (*responses.Subsonic, erro
 		return nil, err
 	}
 
-	enhanced, _ := req.Params(r).Bool("enhanced")
+	p := req.Params(r)
+	enhanced, _ := p.Bool("enhanced")
+	client, _ := p.String("c")
 
 	response := newResponse()
-	response.LyricsList = buildLyricsList(mediaFile, structuredLyrics, enhanced)
+	response.LyricsList = buildLyricsListForClient(mediaFile, structuredLyrics, enhanced, client)
 
 	return response, nil
 }

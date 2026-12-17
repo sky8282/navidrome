@@ -467,7 +467,7 @@ func (r *resolver) resolveMediaFile(ctx context.Context, id string) (resolution,
 	}
 	chain := chainState{trace: traceFrom(ctx)}
 	switch {
-	case !conf.Server().EnableMediaFileCoverArt:
+	case !conf.Server().EnableMediaFileCoverArt && !mf.IsVideo():
 		chain.record("embedded", OutcomeSkipped, "EnableMediaFileCoverArt is off")
 		return resolution{}, nil
 	case !mf.HasCoverArt && !mf.IsVideo():
@@ -549,6 +549,9 @@ func resolveEmbeddedWithDuration(ctx context.Context, lib libraryView, ffm ffmpe
 	for _, sf := range sources {
 		r, _, err := sf()
 		if r != nil {
+			if model.IsVideoFile(embedRel) {
+				r = padNonSquareWithBlur(r)
+			}
 			return resolution{reader: r, source: "embedded", sourcePath: abs, refMtime: refMtime}, true
 		}
 		unreadable = unreadable || errors.Is(err, errSourceUnreadable)

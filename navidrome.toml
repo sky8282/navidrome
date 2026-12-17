@@ -1,0 +1,95 @@
+LOGLEVEL = "DEBUG"                  #日志级别。用于故障排除。可能的值：error、warn、info、debug、trace
+AUTHWINDOWLENGTH = "20s"            #身份验证速率限制的窗口长度
+SCANNER_ENABLED = false             #启用/禁用扫描仪。设置为 false 可禁用音乐库的自动扫描
+SCANNER_SCANONSTARTUP = false       #启用/禁用启动时扫描音乐库。设置为 false 禁用
+ScanSchedule = 0                    # 使用“cron”语法配置定期扫描。要完全禁用它，请将其设置为“0”
+TranscodingCacheSize = "1000MB"     # 转码缓存的大小。设置为“0”可禁用缓存
+#挂载多个硬盘
+MusicFolder = "/Volumes/sata/music"
+#TRANSCODING_ENABLED= false #禁用转码
+ADDRESS = "0.0.0.0"
+PORT = "4533"
+DEFAULTLANGUAGE = "zh-Hans"                   # 设置 UI 从新浏览器登录时使用的默认语言。此值必须与 resources/i18n 中的某个文件名匹配
+MPVCMDTEMPLATE = "/Users/sky/Music/mpv"       # 用于构造 mpv 可执行文件调用的 Cmd 模板。用于自动存储塔模式
+FFmpegPath = "/opt/homebrew/bin/ffmpeg"       # ffmpeg 可执行文件的路径。当 Navidrome 找不到它，或者您想使用特定版本时使用它
+MPVPath = "/Users/sky/Music/mpv"              # mpv 路径
+CONFIGFILE = "./navidrome.toml"               # 配置文件
+DATAFOLDER = "./data"                 # 缓存
+#COVERJPEGQUALITY = 50                # 为调整大小的封面艺术图像设置 JPEG 质量百分比
+ENABLEDOWNLOADS = false               # 在UI中启用该选项以从服务器下载音乐/专辑/艺术家/播放列表
+EnableMediaFileCoverArt = true        # 如果设置为 false，则在请求歌曲 CoverArt 时，它将返回专辑 CoverArt
+ENABLESTARRATING = true               # 在 UI 中启用 5 星评级
+ENABLETRANSCODINGCONFIG = false       # 在UI中启用转码配置
+ENABLEUSEREDITING = true              # 使普通用户能够编辑其详细信息并更改其密码
+IMAGECACHESIZE = "2000MB"             # 图像（艺术作品）缓存的大小。设置为“0”可禁用缓存, 或者指定大小 "500MB" 
+MAXSIDEBARPLAYLISTS = 80              # 设置 UI 侧边栏中显示的播放列表的最大数量
+PLAYLISTSPATH = ".:**/**"             # 从何处搜索和导入播放列表。可以是文件夹/撴点的列表
+PREFERSORTTAGS = true                 # 使用 Sort_* 标签对 UI 中的列进行排序
+SCANNER_EXTRACTOR = "taglib"          # 选择元数据提取器实现。选项：taglib 或 ffmpeg
+SESSIONTIMEOUT = "2h"                 # Navidrome 在关闭 web ui 空闲会话之前将等待多长时间
+SMARTPLAYLISTREFRESHDELAY = "100s"    #刷新智能播放列表的频率
+ALBUMPLAYCOUNTMODE = "absolute"       #更改专辑播放计数的计算方式。当设置为 “normalized” 时，专辑播放次数将除以专辑曲目的数量,"absolute" 为绝对值
+
+CoverArtQuality = 75
+Search.FullString = true
+PID.Album = "album"
+Subsonic.ReportRealPath = true
+ND_ENABLEWATCHER = false
+#AGENTS = "netease,deezer,lastfm,listenbrainz"
+AGENTS = "qobuz,netease"
+PLUGINS_ENABLED = true
+#PLUGINS_FOLDER = "./plugins"
+PLUGINS_AUTORELOAD = true
+PLUGINS_LOGLEVEL = "INFO"
+PLUGINS_CACHESIZE = "500MB"
+
+TITLE = "Sunshine"
+ARTIST = "Alice feat. Bob"
+ALBUM = "Brighter Days"
+ALBUMARTIST = "Alice feat. Bob"
+Tags.artist.Aliases = [ "tpe1", "artist", "©art", "author", "iart", "album artist", "albumartist" ]
+Tags.albumartist.Aliases = [ "tpe1", "artist", "©art", "author", "iart", "album artist", "albumartist" ]
+Tags.artist.Split = ["; ", " & ", ", "]
+Tags.albumartist.Split = ["; ", " & ", ", "]
+Tags.mycustomtag.Split = ["; ", " & ", ", "]   #多艺术家分隔符
+Tags.mycustomtag.MaxLength = 2048              #标签值的长度限制。默认值为 1024 
+Tags.mycustomtag.Album = false                 #一个布尔标记，指示此标签是否适用于专辑而不是单个轨道
+SUBSONIC_APPENDSUBTITLE = true                 #在所有 Subsonic API 响应中将 subtitle 标签附加到歌曲标题
+SCANNER_GROUPALBUMRELEASES = true              # 将具有相同艺术家 + 专辑标题的专辑分组为一张专辑
+SUBSONICARTISTPARTICIPATIONS = false           # 在请求艺术家的专辑时，请包括艺术家参与的专辑
+ENABLEARTWORKPRECACHE = true                   # 启用新添加音乐的图像预缓存
+ENABLECOVERANIMATION = true                    # 控制 UI 中的播放器是否对专辑封面进行动画处理（旋转）
+RECENTLYADDEDBYMODTIME = true                  # 按“最近添加”排序时使用音乐文件的修改时间
+#SEARCHFULLSTRING = true                       # 在可搜索字段中的任意位置匹配查询字符串，而不仅仅是在单词边界中
+UNIXSOCKETPERM = "0400"                        # 为 Unix 套接字文件设置文件权限
+#SUBSONIC_DEFAULTREPORTREALPATH = true         #设置为 true 可报告 API 中音乐文件的真实路径。可以为每个客户/玩家单独定制。这可能会带来安全风险，因此默认情况下处于禁用状态
+
+
+AUTOIMPORTPLAYLISTS = true
+ARTISTARTPRIORITY = "album/artist.*,artist.*,external"
+
+ENABLESHARING = false                # 启用共享功能
+UILOGINBACKGROUNDURL = "https://images.pexels.com/photos/7663548/pexels-photo-7663548.jpeg"  #登陆背景图片
+#
+
+LASTFM_LANGUAGE = "en"               # 用于从 Last.fm 检索传记的语言的两个字母代码, en  zh
+ENABLEEXTERNALSERVICES = true        # 将此设置为 false 以完全禁用所有外部集成,如 spotify
+LISTENBRAINZ_ENABLED = true          # 将此项设置为 false 以完全禁用 ListenBrainz 集成
+LASTFM_ENABLED = true                # 将此设置为 false 可完全禁用 Last.fm 集成
+#LISTENBRAINZ_BASEURL = "https://api.listenbrainz.org/1/"      #设置此项以覆盖默认的 ListenBrainz 基 URL（对 Maloja 等自托管解决方案很有用
+
+# Last.fm API 配置
+#LASTFM_APIKEY = "Last.fm API Key" # Last.fm API 密钥 
+#LASTFM_SECRET = "Last.fm API Secret" # Last.fm API 密钥
+
+# Spotify API 配置
+#SPOTIFY_ID = "Spotify Client ID"   # Spotify 客户端 ID
+#SPOTIFY_SECRET = "Spotify Client Secret" # Spotify 客户端密钥
+
+# Last.fm API 配置
+LASTFM_APIKEY = ""  # Last.fm API 密钥
+LASTFM_SECRET = ""  # Last.fm API 密钥
+
+# Spotify API 配置
+SPOTIFY_ID = ""      # Spotify 客户端 ID
+SPOTIFY_SECRET = "" # Spotify 客户端密钥

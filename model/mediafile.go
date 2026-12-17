@@ -148,7 +148,7 @@ func (mf MediaFile) ContentType() string {
 }
 
 func (mf MediaFile) CoverArtID() ArtworkID {
-	if (mf.HasCoverArt || mf.IsVideo()) && conf.Server().EnableMediaFileCoverArt {
+	if mf.IsVideo() || (mf.HasCoverArt && conf.Server().EnableMediaFileCoverArt) {
 		return artworkIDFromMediaFile(mf)
 	}
 	return mf.DiscCoverArtID()

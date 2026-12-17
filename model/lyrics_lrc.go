@@ -35,6 +35,17 @@ var (
 )
 
 func parseLRC(language, text string) (*Lyrics, error) {
+	list, err := parseLRCList(language, text)
+	if err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		return &Lyrics{Lang: language}, nil
+	}
+	return &list[0], nil
+}
+
+func parseLRCList(language, text string) (LyricList, error) {
 	text = str.SanitizeText(text)
 
 	lines := strings.Split(text, "\n")
@@ -51,6 +62,8 @@ func parseLRC(language, text string) (*Lyrics, error) {
 	hasBg := false
 	var timestamps []int64
 	var pendingBg []string
+	var pendingTranslations []string
+	var translationTracks [][]Line
 
 	flushLine := func() {
 		value, cues := parseEnhancedLine(priorLine)
@@ -65,8 +78,10 @@ func parseLRC(language, text string) (*Lyrics, error) {
 				Cue:   shiftELRCCues(cues, timestamps[idx]-timestamps[0]),
 			})
 		}
+		translationTracks = appendTranslationLines(translationTracks, pendingTranslations, timestamps)
 		timestamps = nil
 		pendingBg = nil
+		pendingTranslations = nil
 	}
 
 	for _, line := range lines {
@@ -124,7 +139,11 @@ func parseLRC(language, text string) (*Lyrics, error) {
 			// a line (after any text)
 			if len(times) == 0 || times[0][0] != 0 {
 				if validLine {
-					priorLine += "\n" + line
+					if isEnhancedTranslationLine(priorLine, line) {
+						pendingTranslations = append(pendingTranslations, line)
+					} else {
+						priorLine += "\n" + line
+					}
 				}
 				continue
 			}
@@ -175,33 +194,80 @@ func parseLRC(language, text string) (*Lyrics, error) {
 		flushLine()
 	}
 
-	if hasBg {
-		fillMainAgentID(structuredLines)
-	}
-
-	// If there are repeated values, there is no guarantee that they are in order
-	// In this, case, sort the lyrics by start time
-	if repeated {
-		slices.SortFunc(structuredLines, func(a, b Line) int {
-			return cmp.Compare(*a.Start, *b.Start)
-		})
-	}
-
 	lyrics := Lyrics{
 		DisplayArtist: artist,
 		DisplayTitle:  title,
 		Lang:          language,
-		Line:          normalizeCueLines(structuredLines),
+		Line:          structuredLines,
 		Offset:        offset,
 		Synced:        synced,
 	}
+	return finalizeLRC(lyrics, hasBg, repeated, translationTracks), nil
+}
+
+func appendTranslationLines(tracks [][]Line, pending []string, timestamps []int64) [][]Line {
+	for trIdx, trLine := range pending {
+		trValue, trCues := parseEnhancedLine(trLine)
+		if trValue == "" && len(trCues) == 0 {
+			continue
+		}
+		for len(tracks) <= trIdx {
+			tracks = append(tracks, nil)
+		}
+		for idx := range timestamps {
+			startCopy := timestamps[idx]
+			tracks[trIdx] = append(tracks[trIdx], Line{
+				Start: &startCopy,
+				Value: trValue,
+				Cue:   shiftELRCCues(trCues, timestamps[idx]-timestamps[0]),
+			})
+		}
+	}
+	return tracks
+}
+
+func finalizeLRC(lyrics Lyrics, hasBg, repeated bool, translationTracks [][]Line) LyricList {
 	if hasBg {
+		fillMainAgentID(lyrics.Line)
 		lyrics.Agents = []Agent{
 			{ID: "main", Role: "main"},
 			{ID: backgroundAgentID("main"), Role: "bg"},
 		}
 	}
-	return &lyrics, nil
+	if repeated {
+		slices.SortFunc(lyrics.Line, func(a, b Line) int {
+			return cmp.Compare(*a.Start, *b.Start)
+		})
+	}
+	lyrics.Line = normalizeCueLines(lyrics.Line)
+
+	if len(translationTracks) == 0 {
+		return LyricList{lyrics}
+	}
+
+	lyrics.Kind = LyricKindMain
+	res := make(LyricList, 0, 1+len(translationTracks))
+	res = append(res, lyrics)
+	for _, trLines := range translationTracks {
+		if len(trLines) == 0 {
+			continue
+		}
+		if repeated {
+			slices.SortFunc(trLines, func(a, b Line) int {
+				return cmp.Compare(*a.Start, *b.Start)
+			})
+		}
+		res = append(res, Lyrics{
+			DisplayArtist: lyrics.DisplayArtist,
+			DisplayTitle:  lyrics.DisplayTitle,
+			Kind:          LyricKindTranslation,
+			Lang:          detectTranslationLang(trLines),
+			Line:          normalizeCueLines(trLines),
+			Offset:        lyrics.Offset,
+			Synced:        lyrics.Synced,
+		})
+	}
+	return res
 }
 
 // mergeBgLayers appends parsed [bg:] content to a line's value and cues as a
@@ -258,18 +324,7 @@ func parseEnhancedLine(text string) (string, []Cue) {
 	var rawValue strings.Builder
 	var trailingEnd *int64
 	for i, match := range matches {
-		timeMs, err := parseTime(
-			// Rewrite <...> as [...] so parseTime can handle it with the same logic
-			"["+text[match[0]+1:match[1]-1]+"]",
-			// Adjust match indices to point into our rewritten string (need start/end pairs for each group)
-			[]int{
-				0, match[1] - match[0],
-				adjustGroup(match, 2), adjustGroup(match, 3),
-				adjustGroup(match, 4), adjustGroup(match, 5),
-				adjustGroup(match, 6), adjustGroup(match, 7),
-				adjustGroup(match, 8), adjustGroup(match, 9),
-			},
-		)
+		timeMs, err := parseELRCTimeAt(text, match)
 		if err != nil {
 			continue
 		}
@@ -419,4 +474,64 @@ func parseTime(line string, match []int) (int64, error) {
 
 	timeInMillis := (((((hours * 60) + minutes) * 60) + sec) * 1000) + millis
 	return timeInMillis, nil
+}
+
+func parseELRCTimeAt(text string, match []int) (int64, error) {
+	return parseTime(
+		// Rewrite <...> as [...] so parseTime can handle it with the same logic
+		"["+text[match[0]+1:match[1]-1]+"]",
+		// Adjust match indices to point into our rewritten string (need start/end pairs for each group)
+		[]int{
+			0, match[1] - match[0],
+			adjustGroup(match, 2), adjustGroup(match, 3),
+			adjustGroup(match, 4), adjustGroup(match, 5),
+			adjustGroup(match, 6), adjustGroup(match, 7),
+			adjustGroup(match, 8), adjustGroup(match, 9),
+		},
+	)
+}
+
+// isEnhancedTranslationLine reports whether contLine is a parallel word-timed
+// translation line belonging to mainLine (starts with an inline <mm:ss.xx>
+// marker whose timestamp overlaps mainLine's timeline rather than continuing
+// chronologically after it).
+func isEnhancedTranslationLine(mainLine, contLine string) bool {
+	contMatch := enhancedLRCRegex.FindStringSubmatchIndex(contLine)
+	if contMatch == nil || contMatch[0] != 0 {
+		return false
+	}
+	mainMatches := enhancedLRCRegex.FindAllStringSubmatchIndex(mainLine, -1)
+	if len(mainMatches) == 0 {
+		return false
+	}
+	contStart, err := parseELRCTimeAt(contLine, contMatch)
+	if err != nil {
+		return false
+	}
+	mainLast, err := parseELRCTimeAt(mainLine, mainMatches[len(mainMatches)-1])
+	if err != nil {
+		return false
+	}
+	return contStart <= mainLast
+}
+
+func detectTranslationLang(lines []Line) string {
+	hasHan := false
+	for _, l := range lines {
+		for _, r := range l.Value {
+			if unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
+				return "ja"
+			}
+			if unicode.Is(unicode.Hangul, r) {
+				return "ko"
+			}
+			if unicode.Is(unicode.Han, r) {
+				hasHan = true
+			}
+		}
+	}
+	if hasHan {
+		return "zh"
+	}
+	return "xxx"
 }

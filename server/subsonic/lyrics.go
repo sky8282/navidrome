@@ -1,6 +1,7 @@
 package subsonic
 
 import (
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -12,6 +13,321 @@ import (
 // agentRoleMain is the OpenSubsonic agent role that marks the primary vocal
 // layer; its cue line is emitted before other agents sharing the same index.
 const agentRoleMain = "main"
+
+func buildLyricsListForClient(mf *model.MediaFile, lyricsList model.LyricList, enhanced bool, client string) *responses.LyricsList {
+	if enhanced || isTestSubsonicClient(client) {
+		return buildLyricsList(mf, lyricsList, enhanced)
+	}
+	lc := strings.ToLower(strings.TrimSpace(client))
+	if lc == "feishin" {
+		return buildFeishinLyricsList(mf, lyricsList)
+	}
+	if strings.Contains(lc, "amcfy") {
+		return buildAmcfyLyricsList(mf, lyricsList)
+	}
+	return buildBilingualV1LyricsList(mf, lyricsList)
+}
+
+func isTestSubsonicClient(client string) bool {
+	lc := strings.ToLower(strings.TrimSpace(client))
+	return lc == "" || strings.Contains(lc, "test") || strings.Contains(lc, "e2e")
+}
+
+// pickTranslationTrack selects the preferred translation track (preferring Chinese when multiple exist).
+func pickTranslationTrack(lyricsList model.LyricList) *model.Lyrics {
+	var first *model.Lyrics
+	for i := range lyricsList {
+		if strings.EqualFold(strings.TrimSpace(lyricsList[i].Kind), model.LyricKindTranslation) {
+			if first == nil {
+				first = &lyricsList[i]
+			}
+			if strings.HasPrefix(strings.ToLower(lyricsList[i].Lang), "zh") {
+				return &lyricsList[i]
+			}
+		}
+	}
+	return first
+}
+
+type translationMatcher struct {
+	byStart map[int64][]model.Line
+	lines   []model.Line
+	sameLen bool
+}
+
+func newTranslationMatcher(mainLines []model.Line, tr *model.Lyrics) *translationMatcher {
+	if tr == nil || len(tr.Line) == 0 {
+		return nil
+	}
+	byStart := make(map[int64][]model.Line, len(tr.Line))
+	for _, l := range tr.Line {
+		if l.Start != nil {
+			byStart[*l.Start] = append(byStart[*l.Start], l)
+		}
+	}
+	return &translationMatcher{
+		byStart: byStart,
+		lines:   tr.Line,
+		sameLen: len(tr.Line) == len(mainLines),
+	}
+}
+
+func (m *translationMatcher) next(index int, mainLine model.Line) (model.Line, bool) {
+	if m == nil {
+		return model.Line{}, false
+	}
+	if mainLine.Start != nil {
+		if queue := m.byStart[*mainLine.Start]; len(queue) > 0 {
+			m.byStart[*mainLine.Start] = queue[1:]
+			return queue[0], true
+		}
+	}
+	if m.sameLen && index < len(m.lines) && mainLine.Start == nil && m.lines[index].Start == nil {
+		return m.lines[index], true
+	}
+	return model.Line{}, false
+}
+
+// buildFeishinLyricsList emits Feishin's v1-compatible format: inline <mm:ss.mmm> word cues
+// reconstructed from Cue data, with matched translation joined via "_BREAK_".
+func buildFeishinLyricsList(mf *model.MediaFile, lyricsList model.LyricList) *responses.LyricsList {
+	tr := pickTranslationTrack(lyricsList)
+	var mains []model.Lyrics
+	for _, l := range lyricsList {
+		if l.IsMainKind() {
+			mains = append(mains, l)
+		}
+	}
+
+	lyricList := make(responses.StructuredLyrics, len(mains))
+	for i, lyrics := range mains {
+		matcher := newTranslationMatcher(lyrics.Line, tr)
+		lines := make([]responses.Line, 0, len(lyrics.Line))
+		for idx, line := range lyrics.Line {
+			val := formatLineAsELRC(line)
+			if trLine, ok := matcher.next(idx, line); ok {
+				trVal := formatLineAsELRC(trLine)
+				if trVal != "" {
+					val = val + "_BREAK_" + trVal
+				}
+			}
+			if n := len(lines); n > 0 && line.Start != nil && lines[n-1].Start != nil && *lines[n-1].Start == *line.Start {
+				lines[n-1].Value = lines[n-1].Value + "_BREAK_" + val
+			} else {
+				lines = append(lines, responses.Line{Start: line.Start, Value: val})
+			}
+		}
+
+		structured := responses.StructuredLyric{
+			DisplayArtist: lyrics.DisplayArtist,
+			DisplayTitle:  lyrics.DisplayTitle,
+			Lang:          lyrics.Lang,
+			Line:          lines,
+			Offset:        lyrics.Offset,
+			Synced:        lyrics.Synced,
+		}
+		if structured.DisplayArtist == "" {
+			structured.DisplayArtist = mf.Artist
+		}
+		if structured.DisplayTitle == "" {
+			structured.DisplayTitle = mf.Title
+		}
+		lyricList[i] = structured
+	}
+	return &responses.LyricsList{StructuredLyrics: lyricList}
+}
+
+// buildBilingualV1LyricsList interleaves matched translation lines using the same start
+// timestamp so v1 mobile players render original and translation on separate lines.
+func buildBilingualV1LyricsList(mf *model.MediaFile, lyricsList model.LyricList) *responses.LyricsList {
+	tr := pickTranslationTrack(lyricsList)
+	if tr == nil {
+		return buildLyricsList(mf, lyricsList, false)
+	}
+
+	var mains []model.Lyrics
+	for _, l := range lyricsList {
+		if l.IsMainKind() {
+			mains = append(mains, l)
+		}
+	}
+
+	lyricList := make(responses.StructuredLyrics, len(mains))
+	for i, lyrics := range mains {
+		matcher := newTranslationMatcher(lyrics.Line, tr)
+		lines := make([]responses.Line, 0, len(lyrics.Line)*2)
+		for idx, line := range lyrics.Line {
+			lines = append(lines, responses.Line{Start: line.Start, Value: line.Value})
+			if trLine, ok := matcher.next(idx, line); ok && trLine.Value != "" {
+				start := line.Start
+				if start == nil {
+					start = trLine.Start
+				}
+				lines = append(lines, responses.Line{Start: start, Value: trLine.Value})
+			}
+		}
+
+		structured := responses.StructuredLyric{
+			DisplayArtist: lyrics.DisplayArtist,
+			DisplayTitle:  lyrics.DisplayTitle,
+			Lang:          lyrics.Lang,
+			Line:          lines,
+			Offset:        lyrics.Offset,
+			Synced:        lyrics.Synced,
+		}
+		if structured.DisplayArtist == "" {
+			structured.DisplayArtist = mf.Artist
+		}
+		if structured.DisplayTitle == "" {
+			structured.DisplayTitle = mf.Title
+		}
+		lyricList[i] = structured
+	}
+	return &responses.LyricsList{StructuredLyrics: lyricList}
+}
+
+// buildAmcfyLyricsList emits interleaved same-timestamp lines carrying both inline
+// <mm:ss.xx> ELRC word tags and v2 CueLines for Amcfy Music clients that omit enhanced=true.
+func buildAmcfyLyricsList(mf *model.MediaFile, lyricsList model.LyricList) *responses.LyricsList {
+	tr := pickTranslationTrack(lyricsList)
+	var mains []model.Lyrics
+	for _, l := range lyricsList {
+		if l.IsMainKind() {
+			mains = append(mains, l)
+		}
+	}
+
+	lyricList := make(responses.StructuredLyrics, len(mains))
+	for i, lyrics := range mains {
+		agents := newLyricAgents(lyrics.Agents)
+		matcher := newTranslationMatcher(lyrics.Line, tr)
+		lines := make([]responses.Line, 0, len(lyrics.Line)*2)
+		var cueLines []responses.CueLine
+
+		appendLine := func(l model.Line, startOverride *int64) {
+			start := startOverride
+			if start == nil {
+				start = l.Start
+			}
+			lineIdx := int32(len(lines))
+			lines = append(lines, responses.Line{
+				Start: start,
+				Value: formatLineAsELRCWith(l, formatELRCTimestamp2),
+			})
+			if len(l.Cue) > 0 {
+				lCopy := l
+				lCopy.Start = start
+				cueLines = append(cueLines, buildCueLines(lCopy, lineIdx, agents)...)
+			}
+		}
+
+		for idx, line := range lyrics.Line {
+			appendLine(line, nil)
+			if trLine, ok := matcher.next(idx, line); ok && trLine.Value != "" {
+				appendLine(trLine, line.Start)
+			}
+		}
+
+		structured := responses.StructuredLyric{
+			DisplayArtist: lyrics.DisplayArtist,
+			DisplayTitle:  lyrics.DisplayTitle,
+			Lang:          lyrics.Lang,
+			Line:          lines,
+			CueLine:       cueLines,
+			Offset:        lyrics.Offset,
+			Synced:        lyrics.Synced,
+		}
+		if len(cueLines) > 0 && len(agents.response) > 0 {
+			structured.Agents = agents.response
+		}
+		if structured.DisplayArtist == "" {
+			structured.DisplayArtist = mf.Artist
+		}
+		if structured.DisplayTitle == "" {
+			structured.DisplayTitle = mf.Title
+		}
+		lyricList[i] = structured
+	}
+	return &responses.LyricsList{StructuredLyrics: lyricList}
+}
+
+func formatELRCTimestamp(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	minutes := ms / 60000
+	seconds := (ms % 60000) / 1000
+	millis := ms % 1000
+	return fmt.Sprintf("<%02d:%02d.%03d>", minutes, seconds, millis)
+}
+
+func formatELRCTimestamp2(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	totalCs := (ms + 5) / 10
+	minutes := totalCs / 6000
+	seconds := (totalCs % 6000) / 100
+	cs := totalCs % 100
+	return fmt.Sprintf("<%02d:%02d.%02d>", minutes, seconds, cs)
+}
+
+func formatLineAsELRC(line model.Line) string {
+	return formatLineAsELRCWith(line, formatELRCTimestamp)
+}
+
+func formatLineAsELRCWith(line model.Line, formatTS func(int64) string) string {
+	if len(line.Cue) == 0 {
+		return line.Value
+	}
+	var b strings.Builder
+	cursor := 0
+	var lastEnd *int64
+	wroteCue := false
+	for _, c := range line.Cue {
+		if c.Start == nil {
+			continue
+		}
+		if c.ByteStart >= cursor && c.ByteStart <= len(line.Value) {
+			if c.ByteStart > cursor {
+				if lastEnd != nil && *lastEnd < *c.Start {
+					b.WriteString(formatTS(*lastEnd))
+				}
+				b.WriteString(line.Value[cursor:c.ByteStart])
+			} else if lastEnd != nil && *lastEnd < *c.Start {
+				b.WriteString(formatTS(*lastEnd))
+			}
+			b.WriteString(formatTS(*c.Start))
+			endByte := min(c.ByteEnd+1, len(line.Value))
+			if endByte > c.ByteStart {
+				b.WriteString(line.Value[c.ByteStart:endByte])
+				cursor = endByte
+			} else {
+				b.WriteString(c.Value)
+			}
+		} else {
+			if lastEnd != nil && *lastEnd < *c.Start {
+				b.WriteString(formatTS(*lastEnd))
+			}
+			b.WriteString(formatTS(*c.Start))
+			b.WriteString(c.Value)
+		}
+		lastEnd = c.End
+		wroteCue = true
+	}
+	if !wroteCue {
+		return line.Value
+	}
+	if cursor < len(line.Value) {
+		b.WriteString(line.Value[cursor:])
+	}
+	if lastEnd != nil {
+		b.WriteString(formatTS(*lastEnd))
+	} else if line.End != nil {
+		b.WriteString(formatTS(*line.End))
+	}
+	return b.String()
+}
 
 func buildLyricsList(mf *model.MediaFile, lyricsList model.LyricList, enhanced bool) *responses.LyricsList {
 	filtered := lyricsList

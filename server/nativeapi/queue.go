@@ -124,6 +124,11 @@ func getQueue(ds model.DataStore) http.HandlerFunc {
 		if pq == nil {
 			pq = &model.PlayQueue{}
 		}
+		if isFeishinClient(ctx) {
+			for i := range pq.Items {
+				pq.Items[i].Lyrics = formatNativeLyricsForFeishin(pq.Items[i].Lyrics)
+			}
+		}
 		if !user.IsAdmin {
 			for i := range pq.Items {
 				pq.Items[i].LibraryPath = ""

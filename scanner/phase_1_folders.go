@@ -9,6 +9,7 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -414,6 +415,41 @@ func videoFolderFallback(libPath, folderPath string) (string, string) {
 	}
 }
 
+var videoJunkPrefixPatterns = []*regexp.Regexp{
+	// 去除开头的标签前缀，如 [4K]、[MV]、[Official]、【1080P】、【官方】
+	regexp.MustCompile(`^(?:\[[^\]]+\]|【[^】]+】)\s*[-–—_·.]*\s*`),
+	// 去除曲目号/碟号前缀，如 03. 、03、 、03 - 、1-03. 、1-03 - 、03_、Track 03 -
+	regexp.MustCompile(`^(?:(?i:track|disc|cd|ep)\s*)?(?:\d{1,2}-)?\d{1,3}(?:[.．]\s+|、\s*|\s*[-–—]\s+|_+)`),
+}
+
+func firstNonEmptyTag(values []string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func cleanVideoTitle(fullPath string) string {
+	base := strings.TrimSpace(strings.TrimSuffix(path.Base(fullPath), path.Ext(fullPath)))
+	cleaned := base
+	for {
+		changed := false
+		for _, re := range videoJunkPrefixPatterns {
+			next := strings.TrimSpace(re.ReplaceAllString(cleaned, ""))
+			if next != cleaned && next != "" {
+				cleaned = next
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return cleaned
+}
+
 func (p *phaseFolders) loadVideoMetadata(entry *folderEntry, videosToImport map[string]fs.DirEntry, videoPrev map[string]*model.MediaFile) {
 	uniqueTags := make(map[string]model.Tag, len(entry.tags)+len(videosToImport))
 	for _, t := range entry.tags {
@@ -474,13 +510,16 @@ func (p *phaseFolders) loadVideoMetadata(entry *folderEntry, videosToImport map[
 				rawTags["albumartist"] = []string{fallbackArtist}
 			}
 		}
-		videoTitle := strings.TrimSuffix(path.Base(fullPath), path.Ext(fullPath))
+		videoTitle := firstNonEmptyTag(md.Strings(model.TagName("title")))
+		if videoTitle == "" {
+			videoTitle = cleanVideoTitle(fullPath)
+		}
 		if len(albumArtists) == 0 && len(artists) == 0 {
 			_, folderAlbum := videoFolderFallback(entry.job.lib.Path, entry.path)
 			if folderAlbum == model.MVVirtualAlbumName {
 				albumName = model.MVVirtualAlbumName
 			} else {
-				albumName = "(V)" + folderAlbum
+				albumName = folderAlbum
 			}
 		}
 		deleteTagAliases(rawTags, model.TagName("title"))
@@ -489,7 +528,7 @@ func (p *phaseFolders) loadVideoMetadata(entry *folderEntry, videosToImport map[
 		deleteTagAliases(rawTags, model.TagName("album"))
 		rawTags["album"] = []string{albumName}
 		deleteTagAliases(rawTags, model.TagName("genre"))
-		rawTags["genre"] = []string{"video"}
+		rawTags["genre"] = []string{"Music Video"}
 		info.Tags = rawTags
 		md = metadata.New(fullPath, info)
 
@@ -510,6 +549,7 @@ func (p *phaseFolders) loadVideoMetadata(entry *folderEntry, videosToImport map[
 			}
 		}
 		track.MediaType = model.MediaTypeVideo
+		track.HasCoverArt = true
 		track.Album = albumName
 		track.SortAlbumName = ""
 		track.OrderAlbumName = str.SanitizeFieldForSortingNoArticle(albumName)
