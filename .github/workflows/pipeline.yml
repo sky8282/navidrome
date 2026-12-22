@@ -501,7 +501,12 @@ jobs:
       packages: write
     runs-on: ubuntu-latest
     needs: [build, git-version, check-push-enabled]
-    if: needs.check-push-enabled.outputs.ghcr_enabled == 'true'
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      needs.git-version.result == 'success' &&
+      needs.check-push-enabled.result == 'success' &&
+      needs.check-push-enabled.outputs.ghcr_enabled == 'true'
     env:
       GIT_SHA: ${{ needs.git-version.outputs.git_sha }}
       DOCKER_TAG: ${{ needs.git-version.outputs.docker_tag }}
@@ -547,7 +552,12 @@ jobs:
       contents: read
       packages: read
     needs: [build, git-version, check-push-enabled]
-    if: needs.check-push-enabled.outputs.dockerhub_enabled == 'true'
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      needs.git-version.result == 'success' &&
+      needs.check-push-enabled.result == 'success' &&
+      needs.check-push-enabled.outputs.dockerhub_enabled == 'true'
     continue-on-error: true
     env:
       GIT_SHA: ${{ needs.git-version.outputs.git_sha }}
@@ -613,7 +623,12 @@ jobs:
   msi:
     name: Build Windows installers
     needs: [build, git-version]
-    if: ${{ inputs.publish_release == true && inputs.docker_only != true }}
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      needs.git-version.result == 'success' &&
+      inputs.publish_release == true &&
+      inputs.docker_only != true
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -646,7 +661,13 @@ jobs:
   release:
     name: Package & Publish Release
     needs: [build, msi, git-version]
-    if: ${{ inputs.publish_release == true && inputs.docker_only != true }}
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      needs.msi.result == 'success' &&
+      needs.git-version.result == 'success' &&
+      inputs.publish_release == true &&
+      inputs.docker_only != true
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -724,7 +745,11 @@ jobs:
     name: Upload Linux PKG
     runs-on: ubuntu-latest
     needs: [release]
-    if: ${{ inputs.publish_release == true && inputs.docker_only != true }}
+    if: >-
+      always() &&
+      needs.release.result == 'success' &&
+      inputs.publish_release == true &&
+      inputs.docker_only != true
     strategy:
       matrix:
         item: ${{ fromJson(needs.release.outputs.package_list) }}
