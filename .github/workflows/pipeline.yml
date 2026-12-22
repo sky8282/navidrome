@@ -1,65 +1,89 @@
-name: "Pipeline: Test, Lint, Build"
+name: "Pipeline: Build, Release & Docker"
 on:
-  push:
-    branches:
-      - master
-    tags:
-      - "v*"
-  pull_request:
-    branches:
-      - master
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "发布 GitHub Releases（构建全平台二进制、MSI 和安装包）"
+        type: boolean
+        required: false
+        default: false
+      push_docker:
+        description: "推送容器镜像到 GHCR（若配置了 Docker Hub 账号则同时推送）"
+        type: boolean
+        required: false
+        default: true
+      release_tag:
+        description: "自定义版本号（如 v0.65.1；留空则自动基于最新 Tag 生成）"
+        type: string
+        required: false
+        default: ""
+      run_tests:
+        description: "构建前先运行测试与代码检查（Lint / Go / JS / Windows）"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
-  group: ${{ startsWith(github.ref, 'refs/tags/v') && 'tag' || 'branch' }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || 'false' }}
+  group: manual-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   git-version:
-    name: Get version info
+    name: Get version info & build plan
     runs-on: ubuntu-latest
     outputs:
       git_tag: ${{ steps.git-version.outputs.GIT_TAG }}
       git_sha: ${{ steps.git-version.outputs.GIT_SHA }}
+      docker_tag: ${{ steps.git-version.outputs.DOCKER_TAG }}
+      platforms: ${{ steps.git-version.outputs.PLATFORMS }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Show git version info
-        run: |
-          echo "git describe (dirty): $(git describe --dirty --always --tags)"
-          echo "git describe --tags --abbrev=0: $(git describe --tags --abbrev=0)"
-          echo "git tag: $(git tag --sort=-committerdate | head -n 1)"
-          echo "github_ref: $GITHUB_REF"
-          echo "github_head_sha: ${{ github.event.pull_request.head.sha }}"
-          git tag -l
-      - name: Determine git current SHA and latest tag
+      - name: Determine version and target platforms
         id: git-version
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          PUSH_DOCKER: ${{ inputs.push_docker }}
         run: |
-          GIT_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.65.0")
-          if [ -n "$GIT_TAG" ]; then
-            if [[ "$GITHUB_REF" != refs/tags/* ]]; then
-              GIT_TAG=${GIT_TAG}-SNAPSHOT
-            fi
-            echo "GIT_TAG=$GIT_TAG" >> $GITHUB_OUTPUT
-          fi
+          LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.65.0")
           GIT_SHA=$(git rev-parse --short HEAD)
-          PR_NUM=$(jq --raw-output .pull_request.number "$GITHUB_EVENT_PATH")
-          if [[ $PR_NUM != "null" ]]; then
-            GIT_SHA=$(echo "${{ github.event.pull_request.head.sha }}" | cut -c1-8)
-            GIT_SHA="pr-${PR_NUM}/${GIT_SHA}"
+
+          if [ -n "$INPUT_TAG" ]; then
+            [[ "$INPUT_TAG" != v* ]] && INPUT_TAG="v${INPUT_TAG}"
+            GIT_TAG="$INPUT_TAG"
+            DOCKER_TAG="$INPUT_TAG"
+          elif [ "$PUBLISH_RELEASE" = "true" ]; then
+            GIT_TAG="${LATEST_TAG}-build.${GITHUB_RUN_NUMBER}"
+            DOCKER_TAG="$GIT_TAG"
+          else
+            GIT_TAG="${LATEST_TAG}-SNAPSHOT"
+            DOCKER_TAG=""
           fi
-          echo "GIT_SHA=$GIT_SHA" >> $GITHUB_OUTPUT
-          
+
+          if [ "$PUBLISH_RELEASE" = "true" ]; then
+            PLATFORMS='["linux/amd64","linux/arm64","linux/arm/v5","linux/arm/v6","linux/arm/v7","linux/386","linux/riscv64","darwin/amd64","darwin/arm64","freebsd/amd64","windows/amd64","windows/386"]'
+          else
+            # 仅推送容器时只构建 Linux 容器架构；若只需主流架构可精简为 ["linux/amd64","linux/arm64"]
+            PLATFORMS='["linux/amd64","linux/arm64","linux/arm/v6","linux/arm/v7","linux/386","linux/riscv64"]'
+          fi
+
+          echo "GIT_TAG=$GIT_TAG" >> "$GITHUB_OUTPUT"
+          echo "GIT_SHA=$GIT_SHA" >> "$GITHUB_OUTPUT"
+          echo "DOCKER_TAG=$DOCKER_TAG" >> "$GITHUB_OUTPUT"
+          echo "PLATFORMS=$PLATFORMS" >> "$GITHUB_OUTPUT"
+
           echo "GIT_TAG=$GIT_TAG"
           echo "GIT_SHA=$GIT_SHA"
+          echo "DOCKER_TAG=$DOCKER_TAG"
+          echo "PLATFORMS=$PLATFORMS"
 
   go-lint:
     name: Lint Go code
+    if: ${{ inputs.run_tests == true }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -68,8 +92,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # Keep CI on the same version `make lint` installs, so a clean local run
-      # cannot turn red in CI just because a new golangci-lint was released.
       - name: Resolve golangci-lint version
         id: golangci-version
         run: echo "version=$(grep '^GOLANGCI_LINT_VERSION' Makefile | cut -d ' ' -f 3)" >> "$GITHUB_OUTPUT"
@@ -77,7 +99,6 @@ jobs:
       - name: Test custom linters
         run: for d in tools/*/; do (cd "$d" && go test ./...) || exit 1; done
 
-      # The action finds .custom-gcl.yml and lints with a binary built with the linters in tools/
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
@@ -121,35 +142,9 @@ jobs:
             exit 1
           fi
 
-      - name: Check for breaking OpenAPI changes
-        if: github.event_name == 'pull_request'
-        run: |
-          git fetch --no-tags --depth=1 origin ${{ github.event.pull_request.base.sha }}
-          make api-diff API_DIFF_BASE=${{ github.event.pull_request.base.sha }}
-
-  validate-migrations:
-    name: Validate DB migrations
-    runs-on: ubuntu-latest
-    # PR-only gate is at step level: a job-level skip would propagate through
-    # the needs chain (actions/runner#491) and skip all release jobs on tag pushes.
-    steps:
-      - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
-        with:
-          fetch-depth: 0
-      # Refresh the base branch so the check compares against its CURRENT tip,
-      # not the (possibly stale) commit the PR was opened against.
-      - name: Fetch latest base branch
-        if: github.event_name == 'pull_request'
-        run: git fetch --no-tags origin "+refs/heads/${{ github.event.pull_request.base.ref }}:refs/remotes/origin/${{ github.event.pull_request.base.ref }}"
-      - name: Validate migration ordering and naming
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: origin/${{ github.event.pull_request.base.ref }}
-        run: ./.github/workflows/validate-migrations.sh
-
   go:
     name: Test Go code
+    if: ${{ inputs.run_tests == true }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out code into the Go module directory
@@ -162,8 +157,6 @@ jobs:
       - name: Download dependencies
         run: go mod download
 
-      # Name must stay unique across the workflow: octocov matches step names
-      # by name across every job, and waits for each match to finish.
       - name: Test with coverage
         run: go test -shuffle=on -tags netgo,sqlite_fts5 -race -v -covermode=atomic -coverprofile=coverage.out $(go list ./... | grep -v '/plugins$')
 
@@ -183,6 +176,7 @@ jobs:
 
   go-plugins:
     name: Test Go plugins
+    if: ${{ inputs.run_tests == true }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out code into the Go module directory
@@ -193,8 +187,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # Without this, the suite recompiles every test plugin WASM module,
-      # which dominates its runtime under -race.
       - name: Cache the WASM compilation cache
         uses: actions/cache@v6
         with:
@@ -214,6 +206,7 @@ jobs:
 
   coverage:
     name: Report coverage
+    if: ${{ inputs.run_tests == true }}
     runs-on: ubuntu-latest
     needs: [go, go-plugins]
     permissions:
@@ -228,8 +221,6 @@ jobs:
         with:
           pattern: octocov-*
 
-      # Merge here rather than letting octocov do it: octocov reports statement
-      # coverage for a single profile, but switches to line counting for several.
       - name: Merge coverage profiles
         run: |
           echo "mode: atomic" > coverage.out
@@ -238,22 +229,9 @@ jobs:
 
       - uses: k1LoW/octocov-action@v1
 
-      - name: Save the PR number for the comment workflow
-        if: github.event_name == 'pull_request'
-        run: echo "${{ github.event.pull_request.number }}" > pr_number
-
-      - name: Upload the merged profile for the comment workflow
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          name: octocov-pr
-          path: |
-            coverage.out
-            pr_number
-          if-no-files-found: error
-
   go-windows:
     name: Test Go code (Windows)
+    if: ${{ inputs.run_tests == true }}
     runs-on: windows-2022
     env:
       FFMPEG_VERSION: "7.1"
@@ -328,6 +306,7 @@ jobs:
 
   js:
     name: Test JS code
+    if: ${{ inputs.run_tests == true }}
     runs-on: ubuntu-latest
     env:
       NODE_OPTIONS: "--max_old_space_size=4096"
@@ -361,6 +340,7 @@ jobs:
 
   i18n-lint:
     name: Lint i18n files
+    if: ${{ inputs.run_tests == true }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -377,28 +357,39 @@ jobs:
           done
       - run: ./.github/workflows/validate-translations.sh -v
 
-
   check-push-enabled:
-    name: Check Docker configuration
+    name: Check Docker push targets
     runs-on: ubuntu-latest
     outputs:
-      is_enabled: ${{ steps.check.outputs.is_enabled }}
+      ghcr_enabled: ${{ steps.check.outputs.ghcr_enabled }}
+      dockerhub_enabled: ${{ steps.check.outputs.dockerhub_enabled }}
     steps:
-      - name: Check if Docker push is configured
+      - name: Resolve Docker push targets
         id: check
-        run: echo "is_enabled=${{ secrets.DOCKER_HUB_USERNAME != '' }}" >> $GITHUB_OUTPUT
+        run: |
+          echo "ghcr_enabled=${{ inputs.push_docker == true }}" >> "$GITHUB_OUTPUT"
+          echo "dockerhub_enabled=${{ inputs.push_docker == true && secrets.DOCKER_HUB_USERNAME != '' && secrets.DOCKER_HUB_PASSWORD != '' && vars.DOCKER_HUB_REPO != '' }}" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build
-    needs: [js, go, go-plugins, go-windows, go-lint, i18n-lint, git-version, check-push-enabled, validate-migrations]
+    name: Build (${{ matrix.platform }})
+    needs: [js, go, go-plugins, go-windows, go-lint, i18n-lint, git-version, check-push-enabled]
+    if: >-
+      always() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (inputs.publish_release == true || inputs.push_docker == true)
+    permissions:
+      contents: read
+      packages: write
     strategy:
       matrix:
-        platform: [ linux/amd64, linux/arm64, linux/arm/v5, linux/arm/v6, linux/arm/v7, linux/386, linux/riscv64, darwin/amd64, darwin/arm64, freebsd/amd64, windows/amd64, windows/386 ]
+        platform: ${{ fromJson(needs.git-version.outputs.platforms) }}
     runs-on: ubuntu-latest
     env:
       IS_LINUX: ${{ startsWith(matrix.platform, 'linux/') && 'true' || 'false' }}
       IS_ARMV5: ${{ matrix.platform == 'linux/arm/v5' && 'true' || 'false' }}
-      IS_DOCKER_PUSH_CONFIGURED: ${{ needs.check-push-enabled.outputs.is_enabled == 'true' }}
+      SHOULD_BUILD_BINARIES: ${{ inputs.publish_release == true && 'true' || 'false' }}
+      SHOULD_PUSH_DOCKER: ${{ needs.check-push-enabled.outputs.ghcr_enabled == 'true' && 'true' || 'false' }}
       DOCKER_BUILD_SUMMARY: false
       GIT_SHA: ${{ needs.git-version.outputs.git_sha }}
       GIT_TAG: ${{ needs.git-version.outputs.git_tag }}
@@ -407,7 +398,7 @@ jobs:
         id: set-platform
         run: |
           PLATFORM=$(echo ${{ matrix.platform }} | tr '/' '_')
-          echo "PLATFORM=$PLATFORM" >> $GITHUB_ENV
+          echo "PLATFORM=$PLATFORM" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v7
 
@@ -419,8 +410,10 @@ jobs:
           hub_repository: ${{ vars.DOCKER_HUB_REPO }}
           hub_username: ${{ secrets.DOCKER_HUB_USERNAME }}
           hub_password: ${{ secrets.DOCKER_HUB_PASSWORD }}
+          custom_tag: ${{ needs.git-version.outputs.docker_tag }}
 
       - name: Build Binaries
+        if: env.SHOULD_BUILD_BINARIES == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -434,14 +427,11 @@ jobs:
             GIT_TAG=${{ env.GIT_TAG }}
 
       - name: Set up QEMU for smoke test
-        if: env.IS_LINUX == 'true'
+        if: env.SHOULD_BUILD_BINARIES == 'true' && env.IS_LINUX == 'true'
         uses: docker/setup-qemu-action@v4
 
-      # The binary is static, so binfmt+qemu runs it directly on the runner.
-      # Catches startup crashes in cross-compiled binaries before they ship,
-      # e.g. the broken ifunc relocations on 32-bit arm from issue #5738.
       - name: Smoke-test binary
-        if: env.IS_LINUX == 'true'
+        if: env.SHOULD_BUILD_BINARIES == 'true' && env.IS_LINUX == 'true'
         run: |
           BIN=./output/${{ env.PLATFORM }}/navidrome
           chmod +x "$BIN"
@@ -449,6 +439,7 @@ jobs:
           echo "OK: ${{ matrix.platform }} binary starts"
 
       - name: Upload Binaries
+        if: env.SHOULD_BUILD_BINARIES == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: navidrome-${{ env.PLATFORM }}
@@ -457,7 +448,7 @@ jobs:
 
       - name: Build and push image by digest
         id: push-image
-        if: env.IS_LINUX == 'true' && env.IS_DOCKER_PUSH_CONFIGURED == 'true' && env.IS_ARMV5 == 'false'
+        if: env.SHOULD_PUSH_DOCKER == 'true' && env.IS_LINUX == 'true' && env.IS_ARMV5 == 'false'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -468,19 +459,19 @@ jobs:
             GIT_SHA=${{ env.GIT_SHA }}
             GIT_TAG=${{ env.GIT_TAG }}
           outputs: |
-            type=image,name=${{ steps.docker.outputs.hub_repository }},push-by-digest=true,name-canonical=true,push=${{ steps.docker.outputs.hub_enabled }}
             type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+            ${{ steps.docker.outputs.hub_enabled == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.docker.outputs.hub_repository) || '' }}
 
       - name: Export digest
-        if: env.IS_LINUX == 'true' && env.IS_DOCKER_PUSH_CONFIGURED == 'true' && env.IS_ARMV5 == 'false'
+        if: env.SHOULD_PUSH_DOCKER == 'true' && env.IS_LINUX == 'true' && env.IS_ARMV5 == 'false'
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.push-image.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"          
+          touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
         uses: actions/upload-artifact@v7
-        if: env.IS_LINUX == 'true' && env.IS_DOCKER_PUSH_CONFIGURED == 'true' && env.IS_ARMV5 == 'false'
+        if: env.SHOULD_PUSH_DOCKER == 'true' && env.IS_LINUX == 'true' && env.IS_ARMV5 == 'false'
         with:
           name: digests-${{ env.PLATFORM }}
           path: /tmp/digests/*
@@ -488,13 +479,13 @@ jobs:
           retention-days: 1
 
   push-manifest-ghcr:
-    name: Push to GHCR
+    name: Push manifest to GHCR
     permissions:
       contents: read
       packages: write
     runs-on: ubuntu-latest
-    needs: [build, check-push-enabled]
-    if: needs.check-push-enabled.outputs.is_enabled == 'true'
+    needs: [build, git-version, check-push-enabled]
+    if: needs.check-push-enabled.outputs.ghcr_enabled == 'true'
     env:
       REGISTRY_IMAGE: ghcr.io/${{ github.repository }}
     steps:
@@ -512,30 +503,27 @@ jobs:
         id: docker
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          custom_tag: ${{ needs.git-version.outputs.docker_tag }}
 
       - name: Create manifest list and push to ghcr.io
         working-directory: /tmp/digests
         run: |
           docker buildx imagetools create $(jq -cr '.tags | map(select(startswith("ghcr.io"))) | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ env.REGISTRY_IMAGE }}@sha256:%s ' *)          
+            $(printf '${{ env.REGISTRY_IMAGE }}@sha256:%s ' *)
 
       - name: Inspect image in ghcr.io
         run: |
           docker buildx imagetools inspect ${{ env.REGISTRY_IMAGE }}:${{ steps.docker.outputs.version }}
 
   push-manifest-dockerhub:
-    name: Push to Docker Hub (${{ matrix.repository }})
+    name: Push manifest to Docker Hub
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    needs: [build, check-push-enabled]
-    if: needs.check-push-enabled.outputs.is_enabled == 'true' && vars.DOCKER_HUB_REPO != ''
+      packages: read
+    needs: [build, git-version, check-push-enabled]
+    if: needs.check-push-enabled.outputs.dockerhub_enabled == 'true'
     continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        # Always push to DOCKER_HUB_REPO. The upstream repository also pushes to the navidrome/navidrome org repository.
-        repository: ${{ fromJSON(github.repository == 'navidrome/navidrome' && format('["{0}","navidrome/navidrome"]', vars.DOCKER_HUB_REPO) || format('["{0}"]', vars.DOCKER_HUB_REPO)) }}
     steps:
       - uses: actions/checkout@v7
 
@@ -551,9 +539,10 @@ jobs:
         id: docker
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          hub_repository: ${{ matrix.repository }}
+          hub_repository: ${{ vars.DOCKER_HUB_REPO }}
           hub_username: ${{ secrets.DOCKER_HUB_USERNAME }}
           hub_password: ${{ secrets.DOCKER_HUB_PASSWORD }}
+          custom_tag: ${{ needs.git-version.outputs.docker_tag }}
 
       - name: Create manifest list and push to Docker Hub
         uses: nick-fields/retry@v4
@@ -568,11 +557,13 @@ jobs:
 
       - name: Inspect image in Docker Hub
         run: |
-          docker buildx imagetools inspect ${{ matrix.repository }}:${{ steps.docker.outputs.version }}
+          docker buildx imagetools inspect ${{ vars.DOCKER_HUB_REPO }}:${{ steps.docker.outputs.version }}
 
   cleanup-digests:
     name: Cleanup digest artifacts
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
     needs: [push-manifest-ghcr, push-manifest-dockerhub]
     if: always() && needs.push-manifest-ghcr.result == 'success'
     steps:
@@ -587,8 +578,8 @@ jobs:
   msi:
     name: Build Windows installers
     needs: [build, git-version]
+    if: ${{ inputs.publish_release == true }}
     runs-on: ubuntu-24.04
-
     steps:
       - uses: actions/checkout@v7
 
@@ -618,8 +609,9 @@ jobs:
           retention-days: 7
 
   release:
-    name: Package/Release
-    needs: [build, msi]
+    name: Package & Publish Release
+    needs: [build, msi, git-version]
+    if: ${{ inputs.publish_release == true }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -639,22 +631,28 @@ jobs:
 
       - run: ls -lR ./binaries
 
-      - name: Set RELEASE_FLAGS for snapshot releases
-        if: env.IS_RELEASE == 'false'
-        run: echo 'RELEASE_FLAGS=--snapshot' >> $GITHUB_ENV
+      - name: Tag HEAD locally for GoReleaser
+        env:
+          GIT_TAG: ${{ needs.git-version.outputs.git_tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$GIT_TAG" HEAD
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
           version: '2.16.0'
-          args: "release --clean --skip=publish -f release/goreleaser.yml ${{ env.RELEASE_FLAGS }}"
+          args: "release --clean --skip=publish,validate -f release/goreleaser.yml"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish to GitHub Releases
-        if: env.IS_RELEASE == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.git-version.outputs.git_tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.git-version.outputs.git_tag }}
           generate_release_notes: true
           files: |
             dist/*.tar.gz
@@ -665,55 +663,45 @@ jobs:
             dist/*checksums*.txt
             binaries/*.msi
 
-      - name: Remove build artifacts
+      - name: Remove archive artifacts
         run: |
           ls -l ./dist
-          rm ./dist/*.tar.gz ./dist/*.zip
+          rm -f ./dist/*.tar.gz ./dist/*.zip
 
-      - name: Upload all-packages artifact
+      - name: Upload Linux packages artifact
         uses: actions/upload-artifact@v7
         with:
           name: packages
-          path: dist/navidrome_0*
+          path: |
+            dist/*.deb
+            dist/*.rpm
 
       - id: set-package-list
         name: Export list of generated packages
         run: |
           cd dist
           set +x
-          ITEMS=$(ls navidrome_0* | sed 's/^navidrome_0[^_]*_linux_//' | jq -R -s -c 'split("\n")[:-1]')
-          echo $ITEMS
-          echo "package_list=${ITEMS}" >> $GITHUB_OUTPUT
+          ITEMS=$(ls *.deb *.rpm 2>/dev/null | sed 's/^navidrome_[^_]*_linux_//' | jq -R -s -c 'split("\n")[:-1]')
+          echo "$ITEMS"
+          echo "package_list=${ITEMS}" >> "$GITHUB_OUTPUT"
 
   upload-packages:
     name: Upload Linux PKG
     runs-on: ubuntu-latest
     needs: [release]
+    if: ${{ inputs.publish_release == true }}
     strategy:
       matrix:
         item: ${{ fromJson(needs.release.outputs.package_list) }}
     steps:
-      - name: Download all-packages artifact
+      - name: Download Linux packages artifact
         uses: actions/download-artifact@v8
         with:
           name: packages
           path: ./dist
 
-      - name: Upload all-packages artifact
+      - name: Upload single Linux package artifact
         uses: actions/upload-artifact@v7
         with:
           name: navidrome_linux_${{ matrix.item }}
-          path: dist/navidrome_0*_linux_${{ matrix.item }}
-
-#  delete-artifacts:
-#    name: Delete unused artifacts
-#    runs-on: ubuntu-latest
-#    needs: [upload-packages]
-#    steps:
-#      - name: Delete all-packages artifact
-#        env:
-#          GH_TOKEN: ${{ github.token }}
-#        run: |
-#          for artifact in $(gh api repos/${{ github.repository }}/actions/artifacts | jq -r '.artifacts[] | select(.name | startswith("packages")) | .id'); do
-#            gh api --method DELETE repos/${{ github.repository }}/actions/artifacts/$artifact
-#          done
+          path: dist/navidrome_*_linux_${{ matrix.item }}

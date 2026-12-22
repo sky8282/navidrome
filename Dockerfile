@@ -196,7 +196,7 @@ EOT
 ### Build Final Image
 FROM alpine:3.22 AS final
 LABEL maintainer="deluan@navidrome.org"
-LABEL org.opencontainers.image.source="https://github.com/navidrome/navidrome"
+LABEL org.opencontainers.image.source="https://github.com/sky8282/navidrome"
 
 # Install runtime dependencies
 # - libwebp + symlinks: enables native WebP encoding via purego/dlopen

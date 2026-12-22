@@ -14,7 +14,7 @@ set -e
 
 WORKSPACE=$1
 ARCH=$2
-NAVIDROME_BUILD_VERSION=$(echo "$GIT_TAG" | sed -e 's/^v//' -e 's/-SNAPSHOT/.1/')
+NAVIDROME_BUILD_VERSION=$(echo "$GIT_TAG" | sed -e 's/^v//' -e 's/-SNAPSHOT/.1/' -e 's/[^0-9.].*$//')
 
 echo "Building MSI package for $ARCH, version $NAVIDROME_BUILD_VERSION"
 

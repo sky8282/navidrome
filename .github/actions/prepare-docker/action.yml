@@ -1,5 +1,5 @@
 name: 'Prepare Docker Buildx environment'
-description: 'Downloads and extracts the TagLib library, adding it to PKG_CONFIG_PATH'
+description: 'Prepares Docker Buildx, registry logins, and image metadata'
 inputs:
   github_token:
     description: 'GitHub token'
@@ -15,6 +15,10 @@ inputs:
     default: ''
   hub_password:
     description: 'Docker Hub password'
+    required: false
+    default: ''
+  custom_tag:
+    description: 'Optional version tag for manual runs (e.g. v0.65.1)'
     required: false
     default: ''
 outputs:
@@ -42,17 +46,24 @@ runs:
   steps:
     - name: Check Docker Hub configuration
       shell: bash
+      env:
+        HUB_REPO: ${{ inputs.hub_repository }}
+        HUB_USER: ${{ inputs.hub_username }}
+        HUB_PASS: ${{ inputs.hub_password }}
+        CUSTOM_TAG: ${{ inputs.custom_tag }}
       run: |
-        if [ -z "${{inputs.hub_repository}}" ]; then
-          echo "DOCKER_HUB_REPO=none" >> $GITHUB_ENV
-          echo "DOCKER_HUB_ENABLED=false" >> $GITHUB_ENV
+        if [ -z "$HUB_REPO" ] || [ -z "$HUB_USER" ] || [ -z "$HUB_PASS" ]; then
+          echo "DOCKER_HUB_REPO=none" >> "$GITHUB_ENV"
+          echo "DOCKER_HUB_ENABLED=false" >> "$GITHUB_ENV"
         else
-          echo "DOCKER_HUB_REPO=${{inputs.hub_repository}}" >> $GITHUB_ENV
-          echo "DOCKER_HUB_ENABLED=true" >> $GITHUB_ENV
+          echo "DOCKER_HUB_REPO=$HUB_REPO" >> "$GITHUB_ENV"
+          echo "DOCKER_HUB_ENABLED=true" >> "$GITHUB_ENV"
         fi
+        CLEAN_TAG="${CUSTOM_TAG#v}"
+        echo "CUSTOM_DOCKER_TAG=$CLEAN_TAG" >> "$GITHUB_ENV"
 
     - name: Login to Docker Hub
-      if: inputs.hub_username != '' && inputs.hub_password != ''
+      if: env.DOCKER_HUB_ENABLED == 'true'
       uses: docker/login-action@v4
       with:
         username: ${{ inputs.hub_username }}
@@ -80,11 +91,11 @@ runs:
       with:
         github-token: ${{ inputs.github_token }}
         labels: |
-          maintainer=deluan@navidrome.org
+          org.opencontainers.image.source=https://github.com/${{ github.repository }}
         images: |
-          name=${{env.DOCKER_HUB_REPO}},enable=${{env.DOCKER_HUB_ENABLED}}
+          name=${{ env.DOCKER_HUB_REPO }},enable=${{ env.DOCKER_HUB_ENABLED }}
           name=ghcr.io/${{ github.repository }}
         tags: |
-          type=ref,event=pr
-          type=semver,pattern={{version}}
-          type=raw,value=develop,enable={{is_default_branch}}
+          type=raw,value=latest
+          type=raw,value=${{ env.CUSTOM_DOCKER_TAG || 'none' }},enable=${{ env.CUSTOM_DOCKER_TAG != '' }}
+          type=sha,prefix=sha-
