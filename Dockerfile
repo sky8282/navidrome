@@ -216,7 +216,7 @@ RUN mpv --no-video --ao=null --version > /dev/null
 
 # Copy navidrome binary (musl build for Docker, enables native libwebp) and default config
 COPY --from=build-alpine /out/navidrome /app/
-COPY release/linux/navidrome.toml /app/navidrome.toml.default
+COPY release/docker/navidrome.toml /app/navidrome.toml.default
 
 # Auto-copy default config to ND_CONFIGFILE on first start if missing
 RUN <<'EOT'
