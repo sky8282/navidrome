@@ -2,8 +2,13 @@ name: "Pipeline: Build, Release & Docker"
 on:
   workflow_dispatch:
     inputs:
+      docker_only:
+        description: "仅编译推送容器必备项（只编 amd64/arm64 镜像，强制跳过测试、Releases 和其他平台）"
+        type: boolean
+        required: false
+        default: true
       publish_release:
-        description: "发布 GitHub Releases（构建全平台二进制、MSI 和安装包）"
+        description: "发布 GitHub Releases（需先取消勾选上方“仅编译推送容器必备项”）"
         type: boolean
         required: false
         default: false
@@ -18,7 +23,7 @@ on:
         required: false
         default: ""
       run_tests:
-        description: "构建前先运行测试与代码检查（Lint / Go / JS / Windows）"
+        description: "构建前先运行测试与代码检查（勾选“仅编译推送容器必备项”时自动跳过）"
         type: boolean
         required: false
         default: false
@@ -46,6 +51,7 @@ jobs:
         id: git-version
         env:
           INPUT_TAG: ${{ inputs.release_tag }}
+          DOCKER_ONLY: ${{ inputs.docker_only }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
           PUSH_DOCKER: ${{ inputs.push_docker }}
         run: |
@@ -56,7 +62,7 @@ jobs:
             [[ "$INPUT_TAG" != v* ]] && INPUT_TAG="v${INPUT_TAG}"
             GIT_TAG="$INPUT_TAG"
             DOCKER_TAG="$INPUT_TAG"
-          elif [ "$PUBLISH_RELEASE" = "true" ]; then
+          elif [ "$DOCKER_ONLY" != "true" ] && [ "$PUBLISH_RELEASE" = "true" ]; then
             GIT_TAG="${LATEST_TAG}-build.${GITHUB_RUN_NUMBER}"
             DOCKER_TAG="$GIT_TAG"
           else
@@ -64,11 +70,12 @@ jobs:
             DOCKER_TAG=""
           fi
 
-          if [ "$PUBLISH_RELEASE" = "true" ]; then
+          if [ "$DOCKER_ONLY" = "true" ]; then
+            PLATFORMS='["linux/amd64","linux/arm64"]'
+          elif [ "$PUBLISH_RELEASE" = "true" ]; then
             PLATFORMS='["linux/amd64","linux/arm64","linux/arm/v5","linux/arm/v6","linux/arm/v7","linux/386","linux/riscv64","darwin/amd64","darwin/arm64","freebsd/amd64","windows/amd64","windows/386"]'
           else
-            # 仅推送容器时只构建 Linux 容器架构；若只需主流架构可精简为 ["linux/amd64","linux/arm64"]
-            PLATFORMS='["linux/amd64","linux/arm64","linux/arm/v6","linux/arm/v7","linux/386","linux/riscv64"]'
+            PLATFORMS='["linux/amd64","linux/arm64"]'
           fi
 
           echo "GIT_TAG=$GIT_TAG" >> "$GITHUB_OUTPUT"
@@ -83,7 +90,7 @@ jobs:
 
   go-lint:
     name: Lint Go code
-    if: ${{ inputs.run_tests == true }}
+    if: ${{ inputs.run_tests == true && inputs.docker_only != true }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -144,7 +151,7 @@ jobs:
 
   go:
     name: Test Go code
-    if: ${{ inputs.run_tests == true }}
+    if: ${{ inputs.run_tests == true && inputs.docker_only != true }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out code into the Go module directory
@@ -176,7 +183,7 @@ jobs:
 
   go-plugins:
     name: Test Go plugins
-    if: ${{ inputs.run_tests == true }}
+    if: ${{ inputs.run_tests == true && inputs.docker_only != true }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out code into the Go module directory
@@ -206,7 +213,7 @@ jobs:
 
   coverage:
     name: Report coverage
-    if: ${{ inputs.run_tests == true }}
+    if: ${{ inputs.run_tests == true && inputs.docker_only != true }}
     runs-on: ubuntu-latest
     needs: [go, go-plugins]
     permissions:
@@ -231,7 +238,7 @@ jobs:
 
   go-windows:
     name: Test Go code (Windows)
-    if: ${{ inputs.run_tests == true }}
+    if: ${{ inputs.run_tests == true && inputs.docker_only != true }}
     runs-on: windows-2022
     env:
       FFMPEG_VERSION: "7.1"
@@ -306,7 +313,7 @@ jobs:
 
   js:
     name: Test JS code
-    if: ${{ inputs.run_tests == true }}
+    if: ${{ inputs.run_tests == true && inputs.docker_only != true }}
     runs-on: ubuntu-latest
     env:
       NODE_OPTIONS: "--max_old_space_size=4096"
@@ -340,7 +347,7 @@ jobs:
 
   i18n-lint:
     name: Lint i18n files
-    if: ${{ inputs.run_tests == true }}
+    if: ${{ inputs.run_tests == true && inputs.docker_only != true }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -367,8 +374,8 @@ jobs:
       - name: Resolve Docker push targets
         id: check
         run: |
-          echo "ghcr_enabled=${{ inputs.push_docker == true }}" >> "$GITHUB_OUTPUT"
-          echo "dockerhub_enabled=${{ inputs.push_docker == true && secrets.DOCKER_HUB_USERNAME != '' && secrets.DOCKER_HUB_PASSWORD != '' && vars.DOCKER_HUB_REPO != '' }}" >> "$GITHUB_OUTPUT"
+          echo "ghcr_enabled=${{ inputs.docker_only == true || inputs.push_docker == true }}" >> "$GITHUB_OUTPUT"
+          echo "dockerhub_enabled=${{ (inputs.docker_only == true || inputs.push_docker == true) && secrets.DOCKER_HUB_USERNAME != '' && secrets.DOCKER_HUB_PASSWORD != '' && vars.DOCKER_HUB_REPO != '' }}" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.platform }})
@@ -377,7 +384,7 @@ jobs:
       always() &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
-      (inputs.publish_release == true || inputs.push_docker == true)
+      (inputs.docker_only == true || inputs.publish_release == true || inputs.push_docker == true)
     permissions:
       contents: read
       packages: write
@@ -388,7 +395,7 @@ jobs:
     env:
       IS_LINUX: ${{ startsWith(matrix.platform, 'linux/') && 'true' || 'false' }}
       IS_ARMV5: ${{ matrix.platform == 'linux/arm/v5' && 'true' || 'false' }}
-      SHOULD_BUILD_BINARIES: ${{ inputs.publish_release == true && 'true' || 'false' }}
+      SHOULD_BUILD_BINARIES: ${{ inputs.publish_release == true && inputs.docker_only != true && 'true' || 'false' }}
       SHOULD_PUSH_DOCKER: ${{ needs.check-push-enabled.outputs.ghcr_enabled == 'true' && 'true' || 'false' }}
       DOCKER_BUILD_SUMMARY: false
       GIT_SHA: ${{ needs.git-version.outputs.git_sha }}
@@ -453,8 +460,12 @@ jobs:
         with:
           context: .
           file: Dockerfile
+          target: final
           platforms: ${{ matrix.platform }}
-          labels: ${{ steps.docker.outputs.labels }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           build-args: |
             GIT_SHA=${{ env.GIT_SHA }}
             GIT_TAG=${{ env.GIT_TAG }}
@@ -467,6 +478,11 @@ jobs:
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.push-image.outputs.digest }}"
+          if [ -z "$digest" ]; then
+            echo "ERROR: image digest is empty"
+            exit 1
+          fi
+          echo "Exported digest: $digest"
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
@@ -487,7 +503,8 @@ jobs:
     needs: [build, git-version, check-push-enabled]
     if: needs.check-push-enabled.outputs.ghcr_enabled == 'true'
     env:
-      REGISTRY_IMAGE: ghcr.io/${{ github.repository }}
+      GIT_SHA: ${{ needs.git-version.outputs.git_sha }}
+      DOCKER_TAG: ${{ needs.git-version.outputs.docker_tag }}
     steps:
       - uses: actions/checkout@v7
 
@@ -508,12 +525,20 @@ jobs:
       - name: Create manifest list and push to ghcr.io
         working-directory: /tmp/digests
         run: |
-          docker buildx imagetools create $(jq -cr '.tags | map(select(startswith("ghcr.io"))) | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ env.REGISTRY_IMAGE }}@sha256:%s ' *)
+          REGISTRY_IMAGE=$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          TAG_ARGS="-t ${REGISTRY_IMAGE}:latest -t ${REGISTRY_IMAGE}:sha-${GIT_SHA}"
+          if [ -n "$DOCKER_TAG" ]; then
+            TAG_ARGS="$TAG_ARGS -t ${REGISTRY_IMAGE}:${DOCKER_TAG#v}"
+          fi
+          echo "Digests to merge:"
+          ls -la
+          echo "Creating manifest with: $TAG_ARGS"
+          docker buildx imagetools create $TAG_ARGS $(printf "${REGISTRY_IMAGE}@sha256:%s " *)
 
       - name: Inspect image in ghcr.io
         run: |
-          docker buildx imagetools inspect ${{ env.REGISTRY_IMAGE }}:${{ steps.docker.outputs.version }}
+          REGISTRY_IMAGE=$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          docker buildx imagetools inspect "${REGISTRY_IMAGE}:latest"
 
   push-manifest-dockerhub:
     name: Push manifest to Docker Hub
@@ -524,6 +549,10 @@ jobs:
     needs: [build, git-version, check-push-enabled]
     if: needs.check-push-enabled.outputs.dockerhub_enabled == 'true'
     continue-on-error: true
+    env:
+      GIT_SHA: ${{ needs.git-version.outputs.git_sha }}
+      DOCKER_TAG: ${{ needs.git-version.outputs.docker_tag }}
+      DOCKER_HUB_REPO: ${{ vars.DOCKER_HUB_REPO }}
     steps:
       - uses: actions/checkout@v7
 
@@ -552,12 +581,18 @@ jobs:
           retry_wait_seconds: 30
           command: |
             cd /tmp/digests
-            docker buildx imagetools create $(jq -cr '.tags | map(select(startswith("ghcr.io") | not)) | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-              $(printf 'ghcr.io/${{ github.repository }}@sha256:%s ' *)
+            REGISTRY_IMAGE=$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+            HUB_IMAGE=$(echo "${DOCKER_HUB_REPO}" | tr '[:upper:]' '[:lower:]')
+            TAG_ARGS="-t ${HUB_IMAGE}:latest -t ${HUB_IMAGE}:sha-${GIT_SHA}"
+            if [ -n "$DOCKER_TAG" ]; then
+              TAG_ARGS="$TAG_ARGS -t ${HUB_IMAGE}:${DOCKER_TAG#v}"
+            fi
+            docker buildx imagetools create $TAG_ARGS $(printf "${REGISTRY_IMAGE}@sha256:%s " *)
 
       - name: Inspect image in Docker Hub
         run: |
-          docker buildx imagetools inspect ${{ vars.DOCKER_HUB_REPO }}:${{ steps.docker.outputs.version }}
+          HUB_IMAGE=$(echo "${DOCKER_HUB_REPO}" | tr '[:upper:]' '[:lower:]')
+          docker buildx imagetools inspect "${HUB_IMAGE}:latest"
 
   cleanup-digests:
     name: Cleanup digest artifacts
@@ -578,7 +613,7 @@ jobs:
   msi:
     name: Build Windows installers
     needs: [build, git-version]
-    if: ${{ inputs.publish_release == true }}
+    if: ${{ inputs.publish_release == true && inputs.docker_only != true }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -611,7 +646,7 @@ jobs:
   release:
     name: Package & Publish Release
     needs: [build, msi, git-version]
-    if: ${{ inputs.publish_release == true }}
+    if: ${{ inputs.publish_release == true && inputs.docker_only != true }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -689,7 +724,7 @@ jobs:
     name: Upload Linux PKG
     runs-on: ubuntu-latest
     needs: [release]
-    if: ${{ inputs.publish_release == true }}
+    if: ${{ inputs.publish_release == true && inputs.docker_only != true }}
     strategy:
       matrix:
         item: ${{ fromJson(needs.release.outputs.package_list) }}
