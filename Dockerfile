@@ -214,8 +214,28 @@ RUN apk add -U --no-cache curl ffmpeg mpv sqlite libwebp libwebpdemux libwebpmux
 COPY --from=mpv-stubs /out/ /usr/lib/
 RUN mpv --no-video --ao=null --version > /dev/null
 
-# Copy navidrome binary (musl build for Docker, enables native libwebp)
+# Copy navidrome binary (musl build for Docker, enables native libwebp) and default config
 COPY --from=build-alpine /out/navidrome /app/
+COPY release/linux/navidrome.toml /app/navidrome.toml.default
+
+# Auto-copy default config to ND_CONFIGFILE on first start if missing
+RUN <<'EOT'
+cat > /app/entrypoint.sh <<'SCRIPT'
+#!/bin/sh
+set -e
+
+CONFIG_FILE="${ND_CONFIGFILE:-/data/navidrome.toml}"
+mkdir -p "$(dirname "$CONFIG_FILE")" 2>/dev/null || true
+
+if [ ! -f "$CONFIG_FILE" ] && [ -f /app/navidrome.toml.default ]; then
+    cp /app/navidrome.toml.default "$CONFIG_FILE" 2>/dev/null || \
+        echo "Warning: unable to copy default config to $CONFIG_FILE (check directory permissions)"
+fi
+
+exec /app/navidrome "$@"
+SCRIPT
+chmod +x /app/entrypoint.sh
+EOT
 
 VOLUME ["/data", "/music"]
 ENV ND_MUSICFOLDER=/music
@@ -228,5 +248,4 @@ EXPOSE ${ND_PORT}
 WORKDIR /app
 ENV PATH="/app:${PATH}"
 
-ENTRYPOINT ["/app/navidrome"]
-
+ENTRYPOINT ["/app/entrypoint.sh"]
