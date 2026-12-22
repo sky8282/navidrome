@@ -1,0 +1,79 @@
+LOGLEVEL = "DEBUG"                    # 日志级别：error、warn、info、debug、trace
+AUTHWINDOWLENGTH = "20s"              # 身份验证速率限制的窗口长度
+SCANNER_ENABLED = false               # 启用/禁用扫描仪。设置为 false 可禁用音乐库的自动扫描
+SCANNER_SCANONSTARTUP = false         # 启用/禁用启动时扫描音乐库。设置为 false 禁用
+ScanSchedule = "0"                    # 定期扫描 cron 表达式，设为 "0" 完全禁用
+TranscodingCacheSize = "1000MB"       # 转码缓存的大小，设置为 "0" 可禁用缓存
+
+# 容器内固定路径（对应 docker run 的 -v 挂载点）
+MusicFolder = "/music"
+DATAFOLDER = "/data"
+CONFIGFILE = "/data/navidrome.toml"
+
+#TRANSCODING_ENABLED = false          # 禁用转码
+ADDRESS = "0.0.0.0"
+PORT = "4533"
+DEFAULTLANGUAGE = "zh-Hans"           # UI 默认语言
+FFmpegPath = "/usr/bin/ffmpeg"        # 容器内 Alpine 默认 ffmpeg 路径
+MPVPath = "/usr/bin/mpv"              # 容器内 Alpine 默认 mpv 路径
+#MPVCMDTEMPLATE = ""                  # 如需自定义 mpv 调用参数再取消注释
+
+#COVERJPEGQUALITY = 50                # 为调整大小的封面艺术图像设置 JPEG 质量百分比
+ENABLEDOWNLOADS = false               # 在 UI 中启用下载功能
+EnableMediaFileCoverArt = true        # false 时请求歌曲封面会返回专辑封面
+ENABLESTARRATING = true               # 在 UI 中启用 5 星评级
+ENABLETRANSCODINGCONFIG = false       # 在 UI 中启用转码配置
+ENABLEUSEREDITING = true              # 允许普通用户编辑资料与密码
+IMAGECACHESIZE = "2000MB"             # 图像缓存大小，"0" 为禁用
+MAXSIDEBARPLAYLISTS = 80              # 侧边栏显示的最大播放列表数
+PLAYLISTSPATH = ".:**/**"             # 播放列表搜索与导入路径
+PREFERSORTTAGS = true                 # 使用 Sort_* 标签对 UI 列进行排序
+SCANNER_EXTRACTOR = "taglib"          # 元数据提取器：taglib 或 ffmpeg
+SESSIONTIMEOUT = "2h"                 # Web UI 空闲会话超时时间
+SMARTPLAYLISTREFRESHDELAY = "100s"    # 刷新智能播放列表的频率
+ALBUMPLAYCOUNTMODE = "absolute"       # 专辑播放计数模式：absolute 或 normalized
+
+CoverArtQuality = 75
+Search.FullString = true
+PID.Album = "album"
+Subsonic.ReportRealPath = true
+#AGENTS = "netease,deezer,lastfm,listenbrainz"
+AGENTS = "qobuz,netease"
+PLUGINS_ENABLED = true
+#PLUGINS_FOLDER = "/data/plugins"
+PLUGINS_AUTORELOAD = true
+PLUGINS_LOGLEVEL = "INFO"
+PLUGINS_CACHESIZE = "500MB"
+
+Tags.artist.Aliases = [ "tpe1", "artist", "©art", "author", "iart", "album artist", "albumartist" ]
+Tags.albumartist.Aliases = [ "tpe1", "artist", "©art", "author", "iart", "album artist", "albumartist" ]
+Tags.artist.Split = ["; ", " & ", ", "]
+Tags.albumartist.Split = ["; ", " & ", ", "]
+Tags.mycustomtag.Split = ["; ", " & ", ", "]   # 多艺术家分隔符
+Tags.mycustomtag.MaxLength = 2048              # 标签值的长度限制，默认 1024
+Tags.mycustomtag.Album = false                 # 标记该标签是否适用于专辑而非单曲
+
+SUBSONIC_APPENDSUBTITLE = true                 # 在 Subsonic API 响应中将 subtitle 附加到标题
+SCANNER_GROUPALBUMRELEASES = true              # 将相同艺术家 + 专辑标题的发行版分组为一张专辑
+SUBSONICARTISTPARTICIPATIONS = false           # 请求艺术家专辑时是否包含其参与的专辑
+ENABLEARTWORKPRECACHE = true                   # 启用新添加音乐的图像预缓存
+ENABLECOVERANIMATION = true                    # 播放器封面旋转动画
+RECENTLYADDEDBYMODTIME = true                  # 按“最近添加”排序时使用文件修改时间
+UNIXSOCKETPERM = "0400"                        # Unix 套接字文件权限
+
+AUTOIMPORTPLAYLISTS = true
+ARTISTARTPRIORITY = "album/artist.*,artist.*,external"
+
+ENABLESHARING = false                          # 启用共享功能
+UILOGINBACKGROUNDURL = "https://images.pexels.com/photos/7663548/pexels-photo-7663548.jpeg"
+
+LASTFM_LANGUAGE = "en"                         # Last.fm 传记语言：en / zh
+ENABLEEXTERNALSERVICES = true                  # false 将禁用所有外部服务集成
+LISTENBRAINZ_ENABLED = true                    # 启用 ListenBrainz 集成
+LASTFM_ENABLED = true                          # 启用 Last.fm 集成
+#LISTENBRAINZ_BASEURL = "https://api.listenbrainz.org/1/"
+
+LASTFM_APIKEY = ""                             # Last.fm API Key
+LASTFM_SECRET = ""                             # Last.fm API Secret
+SPOTIFY_ID = ""                                # Spotify Client ID
+SPOTIFY_SECRET = ""                            # Spotify Client Secret
