@@ -862,7 +862,24 @@ func mpvCmd() (string, error) {
 	return mpvPath, mpvErr
 }
 
-func buildSpatialMPVArgs(opts TranscodeOptions, pcmOutPath string) []string {
+func resolveSpatialHRTFPath(mPath, configured string) string {
+	hrtf := strings.TrimSpace(configured)
+	if hrtf == "" || filepath.IsAbs(hrtf) {
+		return hrtf
+	}
+	mpvDir := filepath.Dir(mPath)
+	for _, candidate := range []string{
+		filepath.Join(mpvDir, hrtf),
+		filepath.Join(mpvDir, "hrtf", hrtf),
+	} {
+		if err := fileExists(candidate); err == nil {
+			return candidate
+		}
+	}
+	return hrtf
+}
+
+func buildSpatialMPVArgs(opts TranscodeOptions, mPath, pcmOutPath string) []string {
 	cfg := conf.Server().Transcoding
 	output := cfg.SpatialOutput
 	if output == "" {
@@ -876,6 +893,7 @@ func buildSpatialMPVArgs(opts TranscodeOptions, pcmOutPath string) []string {
 	if mode == "" {
 		mode = "mid"
 	}
+	hrtfPath := resolveSpatialHRTFPath(mPath, cfg.SpatialHRTF)
 
 	args := []string{
 		"--no-config",
@@ -910,8 +928,8 @@ func buildSpatialMPVArgs(opts TranscodeOptions, pcmOutPath string) []string {
 		} else {
 			args = append(args, "--ad-ac4-binaural=no", "--ad-ac4-layout=stereo")
 		}
-		if cfg.SpatialHRTF != "" {
-			args = append(args, "--ad-ac4-hrtf="+cfg.SpatialHRTF)
+		if hrtfPath != "" {
+			args = append(args, "--ad-ac4-hrtf="+hrtfPath)
 		}
 		if cfg.SpatialDialogueEnhancement > 0 {
 			args = append(args, "--ad-ac4-dialogue-enhancement="+strconv.Itoa(cfg.SpatialDialogueEnhancement))
@@ -928,8 +946,8 @@ func buildSpatialMPVArgs(opts TranscodeOptions, pcmOutPath string) []string {
 		if output != "binaural" {
 			args = append(args, "--ad-joc-layout=stereo")
 		}
-		if cfg.SpatialHRTF != "" {
-			args = append(args, "--ad-joc-hrtf="+cfg.SpatialHRTF)
+		if hrtfPath != "" {
+			args = append(args, "--ad-joc-hrtf="+hrtfPath)
 		}
 	}
 
@@ -1019,7 +1037,7 @@ func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOpti
 	}
 
 	pipeCtx, cancel := context.WithCancel(ctx)
-	mpvArgs := buildSpatialMPVArgs(opts, "/dev/fd/3")
+	mpvArgs := buildSpatialMPVArgs(opts, mPath, "/dev/fd/3")
 	ffArgs := buildSpatialFFmpegArgs(opts, "pipe:0", encoder)
 
 	log.Trace(ctx, "Executing spatial mpv+ffmpeg pipeline", "mpv", append([]string{mPath}, mpvArgs...), "ffmpeg", append([]string{ffPath}, ffArgs...))
@@ -1127,7 +1145,7 @@ func (e *ffmpeg) transcodeSpatialWithMPVTempPCM(ctx context.Context, mPath, ffPa
 	_ = tmpFile.Close()
 
 	pipeCtx, cancel := context.WithCancel(ctx)
-	mpvArgs := buildSpatialMPVArgs(opts, tmpPcmPath)
+	mpvArgs := buildSpatialMPVArgs(opts, mPath, tmpPcmPath)
 	ffArgs := buildSpatialFFmpegArgs(opts, tmpPcmPath, encoder)
 
 	log.Trace(ctx, "Executing spatial mpv+ffmpeg temp-pcm pipeline", "mpv", append([]string{mPath}, mpvArgs...), "ffmpeg", append([]string{ffPath}, ffArgs...))
