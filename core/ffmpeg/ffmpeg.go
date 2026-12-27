@@ -12,10 +12,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/navidrome/navidrome/conf"
@@ -25,15 +27,16 @@ import (
 
 // TranscodeOptions contains all parameters for a transcoding operation.
 type TranscodeOptions struct {
-	Command    string // DB command template (used to detect custom vs default)
-	Format     string // Target format (mp3, opus, aac, flac)
-	FilePath   string
-	BitRate    int     // kbps, 0 = codec default
-	SampleRate int     // 0 = no constraint
-	Channels   int     // 0 = no constraint
-	BitDepth   int     // 0 = no constraint; valid values: 16, 24, 32
-	Offset     int     // seconds
-	Duration   float32 // seconds; 0 = unknown. Only used to repair a header ffmpeg piped out unfinished.
+	Command     string // DB command template (used to detect custom vs default)
+	Format      string // Target format (mp3, opus, aac, flac)
+	FilePath    string
+	SourceCodec string
+	BitRate     int     // kbps, 0 = codec default
+	SampleRate  int     // 0 = no constraint
+	Channels    int     // 0 = no constraint
+	BitDepth    int     // 0 = no constraint; valid values: 16, 24, 32
+	Offset      int     // seconds
+	Duration    float32 // seconds; 0 = unknown. Only used to repair a header ffmpeg piped out unfinished.
 }
 
 type AudioProbeResult struct {
@@ -95,6 +98,9 @@ func (e *ffmpeg) Transcode(ctx context.Context, opts TranscodeOptions) (io.ReadC
 	}
 	if err := fileExists(opts.FilePath); err != nil {
 		return nil, err
+	}
+	if shouldUseSpatialMPV(opts) {
+		return e.transcodeSpatialWithMPV(ctx, opts)
 	}
 	var args []string
 	if isDefaultCommand(opts.Format, opts.Command) {
@@ -298,6 +304,7 @@ type probeDisposition struct {
 type probeStream struct {
 	CodecName        string            `json:"codec_name"`
 	CodecType        string            `json:"codec_type"`
+	CodecTagString   string            `json:"codec_tag_string"`
 	Profile          string            `json:"profile"`
 	SampleRate       string            `json:"sample_rate"`
 	BitRate          string            `json:"bit_rate"`
@@ -382,8 +389,8 @@ func parseMediaProbeOutput(data []byte) (*MediaProbeResult, error) {
 	}
 
 	if bestAudio != nil {
-		res.Codec = bestAudio.CodecName
-		if strings.EqualFold(bestAudio.CodecName, "eac3") {
+		res.Codec = resolveProbedAudioCodec(bestAudio.CodecName, bestAudio.CodecTagString)
+		if strings.EqualFold(res.Codec, "eac3") {
 			prof := strings.ToLower(bestAudio.Profile)
 			if strings.Contains(prof, "atmos") || strings.Contains(prof, "joc") {
 				res.Codec = "eac3joc"
@@ -426,7 +433,7 @@ func parseProbeOutput(data []byte) (*AudioProbeResult, error) {
 			bitDepth, _ = strconv.Atoi(s.BitsPerRawSample)
 		}
 		result := &AudioProbeResult{
-			Codec:    s.CodecName,
+			Codec:    resolveProbedAudioCodec(s.CodecName, s.CodecTagString),
 			Channels: s.Channels,
 			BitDepth: bitDepth,
 		}
@@ -802,12 +809,403 @@ func (p *encoderProbe) has(ctx context.Context, cmdPath, encoder string) bool {
 	return false
 }
 
+func resolveProbedAudioCodec(codecName, codecTag string) string {
+	c := strings.TrimSpace(codecName)
+	if c == "" || strings.EqualFold(c, "unknown") || strings.EqualFold(c, "none") {
+		switch strings.ToLower(strings.TrimSpace(codecTag)) {
+		case "ac-4", "ac4":
+			return "ac4"
+		case "ec-3", "eac3":
+			return "eac3"
+		case "ac-3", "ac3":
+			return "ac3"
+		}
+	}
+	return c
+}
+
+func isSpatialCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "ac3", "ac-3", "eac3", "eac3joc", "ec3", "ec-3", "e-ac3", "e-ac-3", "eac-3", "ac4", "ac-4":
+		return true
+	}
+	return false
+}
+
+func isAC4Codec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "ac4", "ac-4":
+		return true
+	}
+	return false
+}
+
+func shouldUseSpatialMPV(opts TranscodeOptions) bool {
+	if !conf.Server().Transcoding.SpatialEnabled || !strings.EqualFold(opts.Format, "aac") || !isSpatialCodec(opts.SourceCodec) {
+		return false
+	}
+	_, err := mpvCmd()
+	return err == nil
+}
+
+func mpvCmd() (string, error) {
+	mpvOnce.Do(func() {
+		if conf.Server().MPVPath != "" {
+			mpvPath, mpvErr = exec.LookPath(conf.Server().MPVPath)
+		} else {
+			mpvErr = errors.New("MPVPath is not configured")
+		}
+		if mpvErr == nil {
+			log.Info("Found mpv for spatial transcoding", "path", mpvPath)
+		}
+	})
+	return mpvPath, mpvErr
+}
+
+func buildSpatialMPVArgs(opts TranscodeOptions, pcmOutPath string) []string {
+	cfg := conf.Server().Transcoding
+	output := cfg.SpatialOutput
+	if output == "" {
+		output = "binaural"
+	}
+	engine := cfg.SpatialEngine
+	if engine == "" {
+		engine = "auto"
+	}
+	mode := cfg.SpatialMode
+	if mode == "" {
+		mode = "mid"
+	}
+
+	args := []string{
+		"--no-config",
+		"--no-video",
+		"--audio-display=no",
+		"--no-terminal",
+		"--really-quiet",
+		"--gapless-audio=no",
+		"--audio-channels=stereo",
+		"--audio-samplerate=48000",
+		"--audio-format=float",
+		"--ao=pcm",
+		"--ao-pcm-waveheader=no",
+		"--ao-pcm-file=" + pcmOutPath,
+	}
+
+	if opts.Offset > 0 {
+		args = append(args, "--start="+strconv.Itoa(opts.Offset))
+	}
+
+	if isAC4Codec(opts.SourceCodec) {
+		args = append(args,
+			"--ad-ac4-output="+output,
+			"--ad-ac4-engine="+engine,
+			"--ad-ac4-mode="+mode,
+			"--ad-ac4-head-track=off",
+			"--ad-ac4-ctrl-port=0",
+			"--ad-ac4-scene-port=0",
+		)
+		if output == "binaural" {
+			args = append(args, "--ad-ac4-binaural=yes")
+		} else {
+			args = append(args, "--ad-ac4-binaural=no", "--ad-ac4-layout=stereo")
+		}
+		if cfg.SpatialHRTF != "" {
+			args = append(args, "--ad-ac4-hrtf="+cfg.SpatialHRTF)
+		}
+		if cfg.SpatialDialogueEnhancement > 0 {
+			args = append(args, "--ad-ac4-dialogue-enhancement="+strconv.Itoa(cfg.SpatialDialogueEnhancement))
+		}
+	} else {
+		args = append(args,
+			"--ad-joc-output="+output,
+			"--ad-joc-engine="+engine,
+			"--ad-joc-mode="+mode,
+			"--ad-joc-head-track=off",
+			"--ad-joc-ctrl-port=0",
+			"--ad-joc-scene-port=0",
+		)
+		if output != "binaural" {
+			args = append(args, "--ad-joc-layout=stereo")
+		}
+		if cfg.SpatialHRTF != "" {
+			args = append(args, "--ad-joc-hrtf="+cfg.SpatialHRTF)
+		}
+	}
+
+	args = append(args, "--", opts.FilePath)
+	return args
+}
+
+func selectSpatialAACEncoder(ctx context.Context, cmdPath string) string {
+	aacEncOnce.Do(func() {
+		aacEncName = "aac"
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(probeCtx, cmdPath, "-hide_banner", "-encoders").Output() // #nosec
+		if err == nil {
+			switch {
+			case parseEncodersOutput(out, "aac_at"):
+				aacEncName = "aac_at"
+			case parseEncodersOutput(out, "libfdk_aac"):
+				aacEncName = "libfdk_aac"
+			}
+		}
+		log.Info("Selected AAC encoder for spatial transcoding", "encoder", aacEncName)
+	})
+	return aacEncName
+}
+
+func buildSpatialFFmpegArgs(opts TranscodeOptions, inputPath string, encoder string) []string {
+	bitRate := opts.BitRate
+	if bitRate <= 0 {
+		bitRate = 256
+	}
+	args := []string{
+		"-v", "error",
+		"-f", "f32le",
+		"-ar", "48000",
+		"-ac", "2",
+		"-i", inputPath,
+	}
+	switch encoder {
+	case "aac_at":
+		args = append(args, "-c:a", "aac_at", "-aac_at_mode", "cbr", "-b:a", strconv.Itoa(bitRate)+"k")
+	case "libfdk_aac":
+		args = append(args, "-c:a", "libfdk_aac", "-b:a", strconv.Itoa(bitRate)+"k")
+	default:
+		args = append(args, "-c:a", "aac", "-b:a", strconv.Itoa(bitRate)+"k")
+	}
+	if opts.SampleRate > 0 && opts.SampleRate != 48000 {
+		args = append(args, "-ar", strconv.Itoa(opts.SampleRate))
+	}
+	if opts.Channels > 0 && opts.Channels <= 2 {
+		args = append(args, "-ac", strconv.Itoa(opts.Channels))
+	}
+	args = append(args, "-f", "adts", "-")
+	return args
+}
+
+type spatialPipeCmd struct {
+	*io.PipeReader
+	cancel context.CancelFunc
+	closed *atomic.Bool
+}
+
+func (c *spatialPipeCmd) Close() error {
+	c.closed.Store(true)
+	c.cancel()
+	return c.PipeReader.Close()
+}
+
+func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOptions) (io.ReadCloser, error) {
+	ffPath, err := ffmpegCmd()
+	if err != nil {
+		return nil, err
+	}
+	mPath, err := mpvCmd()
+	if err != nil {
+		return nil, err
+	}
+	encoder := selectSpatialAACEncoder(ctx, ffPath)
+
+	if runtime.GOOS == "windows" {
+		return e.transcodeSpatialWithMPVTempPCM(ctx, mPath, ffPath, encoder, opts)
+	}
+
+	pcmR, pcmW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("creating pcm pipe: %w", err)
+	}
+
+	pipeCtx, cancel := context.WithCancel(ctx)
+	mpvArgs := buildSpatialMPVArgs(opts, "/dev/fd/3")
+	ffArgs := buildSpatialFFmpegArgs(opts, "pipe:0", encoder)
+
+	log.Trace(ctx, "Executing spatial mpv+ffmpeg pipeline", "mpv", append([]string{mPath}, mpvArgs...), "ffmpeg", append([]string{ffPath}, ffArgs...))
+
+	pr, pw := io.Pipe()
+
+	mCmd := exec.CommandContext(pipeCtx, mPath, mpvArgs...) // #nosec
+	mCmd.ExtraFiles = []*os.File{pcmW}
+	mCmd.Stdout = io.Discard
+	mpvStderr := &bytes.Buffer{}
+	mpvStderrWriter := &limitedWriter{buf: mpvStderr, limit: 4096}
+	if log.IsGreaterOrEqualTo(log.LevelTrace) {
+		mCmd.Stderr = io.MultiWriter(os.Stderr, mpvStderrWriter)
+	} else {
+		mCmd.Stderr = mpvStderrWriter
+	}
+
+	fCmd := exec.CommandContext(pipeCtx, ffPath, ffArgs...) // #nosec
+	fCmd.Stdin = pcmR
+	fCmd.Stdout = pw
+	ffStderr := &bytes.Buffer{}
+	ffStderrWriter := &limitedWriter{buf: ffStderr, limit: 4096}
+	if log.IsGreaterOrEqualTo(log.LevelTrace) {
+		fCmd.Stderr = io.MultiWriter(os.Stderr, ffStderrWriter)
+	} else {
+		fCmd.Stderr = ffStderrWriter
+	}
+
+	if err := mCmd.Start(); err != nil {
+		cancel()
+		_ = pcmR.Close()
+		_ = pcmW.Close()
+		_ = pw.Close()
+		_ = pr.Close()
+		return nil, fmt.Errorf("starting mpv: %w", err)
+	}
+	if err := fCmd.Start(); err != nil {
+		cancel()
+		_ = pcmR.Close()
+		_ = pcmW.Close()
+		_ = mCmd.Wait()
+		_ = pw.Close()
+		_ = pr.Close()
+		return nil, fmt.Errorf("starting ffmpeg: %w", err)
+	}
+
+	_ = pcmW.Close()
+	_ = pcmR.Close()
+
+	closed := &atomic.Bool{}
+	go func() {
+		mpvDone := make(chan error, 1)
+		go func() {
+			mpvDone <- mCmd.Wait()
+		}()
+
+		ffErr := fCmd.Wait()
+		if ffErr != nil {
+			cancel()
+		}
+		mpvErr := <-mpvDone
+		cancel()
+
+		if closed.Load() {
+			_ = pw.Close()
+			return
+		}
+		if ffErr != nil {
+			errMsg := fmt.Sprintf("ffmpeg spatial encode failed: %v", ffErr)
+			if s := strings.TrimSpace(ffStderr.String()); s != "" {
+				errMsg += ": " + s
+			}
+			if mpvErr != nil {
+				if s := strings.TrimSpace(mpvStderr.String()); s != "" {
+					errMsg += " (mpv: " + s + ")"
+				}
+			}
+			_ = pw.CloseWithError(errors.New(errMsg))
+			return
+		}
+		if mpvErr != nil {
+			errMsg := fmt.Sprintf("mpv spatial decode failed: %v", mpvErr)
+			if s := strings.TrimSpace(mpvStderr.String()); s != "" {
+				errMsg += ": " + s
+			}
+			_ = pw.CloseWithError(errors.New(errMsg))
+			return
+		}
+		_ = pw.Close()
+	}()
+
+	return &spatialPipeCmd{
+		PipeReader: pr,
+		cancel:     cancel,
+		closed:     closed,
+	}, nil
+}
+
+func (e *ffmpeg) transcodeSpatialWithMPVTempPCM(ctx context.Context, mPath, ffPath, encoder string, opts TranscodeOptions) (io.ReadCloser, error) {
+	tmpFile, err := os.CreateTemp("", "nd-spatial-*.pcm")
+	if err != nil {
+		return nil, fmt.Errorf("creating temp pcm file: %w", err)
+	}
+	tmpPcmPath := tmpFile.Name()
+	_ = tmpFile.Close()
+
+	pipeCtx, cancel := context.WithCancel(ctx)
+	mpvArgs := buildSpatialMPVArgs(opts, tmpPcmPath)
+	ffArgs := buildSpatialFFmpegArgs(opts, tmpPcmPath, encoder)
+
+	log.Trace(ctx, "Executing spatial mpv+ffmpeg temp-pcm pipeline", "mpv", append([]string{mPath}, mpvArgs...), "ffmpeg", append([]string{ffPath}, ffArgs...))
+
+	pr, pw := io.Pipe()
+	closed := &atomic.Bool{}
+
+	go func() {
+		defer cancel()
+		defer func() { _ = os.Remove(tmpPcmPath) }()
+
+		mCmd := exec.CommandContext(pipeCtx, mPath, mpvArgs...) // #nosec
+		mCmd.Stdout = io.Discard
+		mpvStderr := &bytes.Buffer{}
+		mpvStderrWriter := &limitedWriter{buf: mpvStderr, limit: 4096}
+		if log.IsGreaterOrEqualTo(log.LevelTrace) {
+			mCmd.Stderr = io.MultiWriter(os.Stderr, mpvStderrWriter)
+		} else {
+			mCmd.Stderr = mpvStderrWriter
+		}
+
+		if err := mCmd.Run(); err != nil {
+			if closed.Load() {
+				_ = pw.Close()
+				return
+			}
+			errMsg := fmt.Sprintf("mpv spatial decode failed: %v", err)
+			if s := strings.TrimSpace(mpvStderr.String()); s != "" {
+				errMsg += ": " + s
+			}
+			_ = pw.CloseWithError(errors.New(errMsg))
+			return
+		}
+
+		fCmd := exec.CommandContext(pipeCtx, ffPath, ffArgs...) // #nosec
+		fCmd.Stdout = pw
+		ffStderr := &bytes.Buffer{}
+		ffStderrWriter := &limitedWriter{buf: ffStderr, limit: 4096}
+		if log.IsGreaterOrEqualTo(log.LevelTrace) {
+			fCmd.Stderr = io.MultiWriter(os.Stderr, ffStderrWriter)
+		} else {
+			fCmd.Stderr = ffStderrWriter
+		}
+
+		if err := fCmd.Run(); err != nil {
+			if closed.Load() {
+				_ = pw.Close()
+				return
+			}
+			errMsg := fmt.Sprintf("ffmpeg spatial encode failed: %v", err)
+			if s := strings.TrimSpace(ffStderr.String()); s != "" {
+				errMsg += ": " + s
+			}
+			_ = pw.CloseWithError(errors.New(errMsg))
+			return
+		}
+
+		_ = pw.Close()
+	}()
+
+	return &spatialPipeCmd{
+		PipeReader: pr,
+		cancel:     cancel,
+		closed:     closed,
+	}, nil
+}
+
 // These variables are accessible here for tests. Do not use them directly in production code. Use ffmpegCmd() instead.
 var (
 	ffOnce     sync.Once
 	ffmpegPath string
 	ffmpegErr  error
+	mpvOnce    sync.Once
+	mpvPath    string
+	mpvErr     error
 	probeOnce  sync.Once
 	probeAvail bool
+	aacEncOnce sync.Once
+	aacEncName string
 	animWebP   encoderProbe
 )

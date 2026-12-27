@@ -285,6 +285,10 @@ func (s *deciderService) computeTranscodedStream(ctx context.Context, src *Detai
 		BitDepth:   targetBitDepth(src, targetIsLossless),
 		IsLossless: targetIsLossless,
 	}
+	if isSpatialToAAC(src.Codec, targetFormat) {
+		ts.Channels = 2
+		ts.SampleRate = 48000
+	}
 
 	enc := ffmpeg.EncoderFor(ts.Codec)
 	ts.SampleRate = enc.SampleRate(ts.SampleRate)
@@ -368,10 +372,18 @@ func resolveTargetFormat(profile *Profile) (responseContainer, targetFormat stri
 	return responseContainer, targetFormat
 }
 
+func isSpatialMPVActive() bool {
+	return conf.Server().Transcoding.SpatialEnabled && conf.Server().MPVPath != ""
+}
+
+func isSpatialToAAC(srcCodec, targetFormat string) bool {
+	return isSpatialMPVActive() && strings.EqualFold(targetFormat, "aac") && IsSpatialAudioCodec(srcCodec)
+}
+
 // computeBitrate determines the target bitrate for the transcoded stream.
 // Returns false if the profile should be rejected.
 func (s *deciderService) computeBitrate(ctx context.Context, src *Details, targetFormat string, targetIsLossless bool, clientInfo *ClientInfo, ts *Details) bool {
-	if src.IsLossless {
+	if src.IsLossless || isSpatialToAAC(src.Codec, targetFormat) {
 		if !targetIsLossless {
 			if clientInfo.MaxTranscodingAudioBitrate > 0 {
 				ts.Bitrate = clientInfo.MaxTranscodingAudioBitrate

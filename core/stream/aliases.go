@@ -32,7 +32,8 @@ var codecAliasGroups = func() map[string]string {
 	groups := [][]string{
 		{"aac", "adts"},
 		{"ac3", "ac-3"},
-		{"eac3", "e-ac3", "e-ac-3", "eac-3"},
+		{"eac3", "eac3joc", "ec3", "ec-3", "e-ac3", "e-ac-3", "eac-3"},
+		{"ac4", "ac-4"},
 		{"mpc7", "musepack7"},
 		{"mpc8", "musepack8"},
 		{"wma1", "wmav1"},
@@ -83,6 +84,10 @@ func matchesCodec(codec string, codecs []string) bool {
 // IsAACCodec returns true if the given codec or container name resolves to AAC.
 func IsAACCodec(name string) bool {
 	return matchesCodec(name, []string{"aac"}) || matchesContainer(name, []string{"aac"})
+}
+
+func IsSpatialAudioCodec(codec string) bool {
+	return matchesCodec(codec, []string{"ac3", "eac3", "ac4"})
 }
 
 func containsIgnoreCase(slice []string, s string) bool {

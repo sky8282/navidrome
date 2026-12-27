@@ -2,13 +2,16 @@ package stream
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,19 +48,29 @@ type mediaStreamer struct {
 }
 
 type streamJob struct {
-	ms         *mediaStreamer
-	mf         *model.MediaFile
-	filePath   string
-	format     string
-	bitRate    int
-	sampleRate int
-	bitDepth   int
-	channels   int
-	offset     int
+	ms          *mediaStreamer
+	mf          *model.MediaFile
+	filePath    string
+	sourceCodec string
+	format      string
+	bitRate     int
+	sampleRate  int
+	bitDepth    int
+	channels    int
+	offset      int
 }
 
 func (j *streamJob) Key() string {
-	return fmt.Sprintf("%s.%s.%d.%d.%d.%d.%s.%d", j.mf.ID, j.mf.UpdatedAt.Format(time.RFC3339Nano), j.bitRate, j.sampleRate, j.bitDepth, j.channels, j.format, j.offset)
+	base := fmt.Sprintf("%s.%s.%d.%d.%d.%d.%s.%d", j.mf.ID, j.mf.UpdatedAt.Format(time.RFC3339Nano), j.bitRate, j.sampleRate, j.bitDepth, j.channels, j.format, j.offset)
+	if isSpatialToAAC(j.sourceCodec, j.format) {
+		cfg := conf.Server().Transcoding
+		hrtfName := "builtin"
+		if cfg.SpatialHRTF != "" {
+			hrtfName = filepath.Base(cfg.SpatialHRTF)
+		}
+		return fmt.Sprintf("%s.spatial.%s.%s.%s.%d.%s", base, cfg.SpatialOutput, cfg.SpatialEngine, cfg.SpatialMode, cfg.SpatialDialogueEnhancement, hrtfName)
+	}
+	return base
 }
 
 // NewStream creates a Stream for the given MediaFile and Request. It handles both raw streaming (no transcoding)
@@ -98,16 +111,47 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 		return s, nil
 	}
 
+	sourceCodec := mf.AudioCodec()
+	if probe, _ := parseProbeData(mf.ProbeData); probe != nil && probe.Codec != "" {
+		sourceCodec = normalizeProbeCodec(probe.Codec)
+	} else if isSpatialMPVActive() && strings.EqualFold(format, "aac") && mf.ProbeData == "" && isSpatialContainerSuffix(mf.Suffix) && ms.transcoder.IsProbeAvailable() {
+		if probed, err := ms.transcoder.ProbeAudioStream(ctx, filePath); err == nil && probed != nil {
+			if data, mErr := json.Marshal(probed); mErr == nil {
+				mf.ProbeData = string(data)
+				_ = ms.ds.MediaFile().UpdateProbeData(ctx, mf.ID, mf.ProbeData)
+			}
+			if probed.Codec != "" {
+				sourceCodec = normalizeProbeCodec(probed.Codec)
+			}
+		}
+	}
+
+	channels := req.Channels
+	sampleRate := req.SampleRate
+	if isSpatialToAAC(sourceCodec, format) {
+		if bitRate <= 0 {
+			bitRate = lookupDefaultBitrate(ctx, ms.ds, format)
+			s.bitRate = bitRate
+		}
+		if channels == 0 || channels > 2 {
+			channels = 2
+		}
+		if sampleRate == 0 {
+			sampleRate = 48000
+		}
+	}
+
 	job := &streamJob{
-		ms:         ms,
-		mf:         mf,
-		filePath:   filePath,
-		format:     format,
-		bitRate:    bitRate,
-		sampleRate: req.SampleRate,
-		bitDepth:   req.BitDepth,
-		channels:   req.Channels,
-		offset:     req.Offset,
+		ms:          ms,
+		mf:          mf,
+		filePath:    filePath,
+		sourceCodec: sourceCodec,
+		format:      format,
+		bitRate:     bitRate,
+		sampleRate:  sampleRate,
+		bitDepth:    req.BitDepth,
+		channels:    channels,
+		offset:      req.Offset,
 	}
 	r, err := ms.cache.Get(ctx, job)
 	if err != nil {
@@ -121,8 +165,20 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 	}
 	cached = r.Cached
 
-	s.ReadCloser = r
-	s.Seeker = r.Seeker
+	if r.Seeker == nil && shouldMaterializeSeekable(format, mf.Duration) {
+		seekable, mErr := materializeSeekableStream(r, format)
+		if mErr != nil {
+			_ = r.Close()
+			log.Error(ctx, "Error materializing seekable transcoded stream", "id", mf.ID, mErr)
+			return nil, mErr
+		}
+		_ = r.Close()
+		s.ReadCloser = seekable
+		s.Seeker = seekable
+	} else {
+		s.ReadCloser = r
+		s.Seeker = r.Seeker
+	}
 
 	log.Debug(ctx, "Streaming TRANSCODED file", "id", mf.ID, "path", filePath,
 		"requestBitrate", req.BitRate, "requestFormat", req.Format, "requestOffset", req.Offset,
@@ -130,6 +186,45 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 		"selectedBitrate", bitRate, "selectedFormat", format, "cached", cached, "seekable", s.Seekable())
 
 	return s, nil
+}
+
+const maxMaterializeDurationSec = 1800
+
+func shouldMaterializeSeekable(format string, duration float32) bool {
+	if !strings.EqualFold(format, "aac") {
+		return false
+	}
+	return duration <= 0 || duration <= maxMaterializeDurationSec
+}
+
+type tempFileStream struct {
+	*os.File
+	path string
+}
+
+func (t *tempFileStream) Close() error {
+	err := t.File.Close()
+	_ = os.Remove(t.path)
+	return err
+}
+
+func materializeSeekableStream(src io.Reader, format string) (*tempFileStream, error) {
+	tmpFile, err := os.CreateTemp("", "nd-transcode-*."+strings.ToLower(format))
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := io.Copy(tmpFile, src); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, err
+	}
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, err
+	}
+	return &tempFileStream{File: tmpFile, path: tmpPath}, nil
 }
 
 type Stream struct {
@@ -300,22 +395,23 @@ func NewTranscodingCache() TranscodingCache {
 			// governed by Transcoding.EnableCancellation so unchanged configs
 			// keep their previous observable behavior.
 			var transcodingCtx context.Context
-			if job.ms.limiter.Enabled() || conf.Server().Transcoding.EnableCancellation {
+			if job.ms.limiter.Enabled() || conf.Server().Transcoding.EnableCancellation || isSpatialToAAC(job.sourceCodec, job.format) || shouldMaterializeSeekable(job.format, job.mf.Duration) {
 				transcodingCtx = ctx
 			} else {
 				transcodingCtx = request.AddValues(context.Background(), ctx)
 			}
 
 			out, err := job.ms.transcoder.Transcode(transcodingCtx, ffmpeg.TranscodeOptions{
-				Command:    command,
-				Format:     job.format,
-				FilePath:   job.filePath,
-				BitRate:    job.bitRate,
-				SampleRate: job.sampleRate,
-				BitDepth:   job.bitDepth,
-				Channels:   job.channels,
-				Offset:     job.offset,
-				Duration:   job.mf.Duration,
+				Command:     command,
+				Format:      job.format,
+				FilePath:    job.filePath,
+				SourceCodec: job.sourceCodec,
+				BitRate:     job.bitRate,
+				SampleRate:  job.sampleRate,
+				BitDepth:    job.bitDepth,
+				Channels:    job.channels,
+				Offset:      job.offset,
+				Duration:    job.mf.Duration,
 			})
 			if err != nil {
 				release()

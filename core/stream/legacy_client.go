@@ -118,7 +118,8 @@ func (s *deciderService) resolve(ctx context.Context, mf *model.MediaFile, clien
 		}
 	}
 
-	decision, err := s.MakeDecision(ctx, mf, clientInfo, TranscodeOptions{SkipProbe: true})
+	skipProbe := !shouldProbeSpatialContainer(mf, clientInfo)
+	decision, err := s.MakeDecision(ctx, mf, clientInfo, TranscodeOptions{SkipProbe: skipProbe})
 	if err != nil {
 		log.Error(ctx, "Error making transcode decision, falling back to raw", "id", mf.ID, err)
 		req.Format = "raw"
@@ -137,4 +138,21 @@ func (s *deciderService) resolve(ctx context.Context, mf *model.MediaFile, clien
 		return req, false
 	}
 	return req, true
+}
+
+func isSpatialContainerSuffix(suffix string) bool {
+	return strings.EqualFold(suffix, "m4a") || strings.EqualFold(suffix, "mp4")
+}
+
+func shouldProbeSpatialContainer(mf *model.MediaFile, clientInfo *ClientInfo) bool {
+	if !isSpatialMPVActive() || mf.ProbeData != "" || !isSpatialContainerSuffix(mf.Suffix) {
+		return false
+	}
+	for i := range clientInfo.TranscodingProfiles {
+		_, targetFormat := resolveTargetFormat(&clientInfo.TranscodingProfiles[i])
+		if strings.EqualFold(targetFormat, "aac") {
+			return true
+		}
+	}
+	return false
 }

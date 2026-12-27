@@ -17,6 +17,14 @@ func normalizeProbeCodec(codec string) string {
 	if strings.HasPrefix(c, "pcm_") {
 		return "pcm"
 	}
+	switch c {
+	case "ac-3":
+		return "ac3"
+	case "eac3joc", "ec3", "ec-3", "e-ac3", "e-ac-3", "eac-3":
+		return "eac3"
+	case "ac-4":
+		return "ac4"
+	}
 	return c
 }
 

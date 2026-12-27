@@ -185,9 +185,15 @@ type scannerOptions struct {
 }
 
 type transcodingOptions struct {
-	MaxConcurrent        int
-	MaxConcurrentPerUser int
-	EnableCancellation   bool
+	MaxConcurrent              int
+	MaxConcurrentPerUser       int
+	EnableCancellation         bool
+	SpatialEnabled             bool
+	SpatialOutput              string
+	SpatialEngine              string
+	SpatialMode                string
+	SpatialHRTF                string
+	SpatialDialogueEnhancement int
 }
 
 type subsonicOptions struct {
@@ -1180,6 +1186,12 @@ func setViperDefaults() {
 	viper.SetDefault("transcoding.maxconcurrent", 0)
 	viper.SetDefault("transcoding.maxconcurrentperuser", 0)
 	viper.SetDefault("transcoding.enablecancellation", false)
+	viper.SetDefault("transcoding.spatialenabled", true)
+	viper.SetDefault("transcoding.spatialoutput", "binaural")
+	viper.SetDefault("transcoding.spatialengine", "auto")
+	viper.SetDefault("transcoding.spatialmode", "mid")
+	viper.SetDefault("transcoding.spatialhrtf", "")
+	viper.SetDefault("transcoding.spatialdialogueenhancement", 0)
 	viper.SetDefault("agents", "deezer,listenbrainz")
 	viper.SetDefault("lastfm.enabled", true)
 	viper.SetDefault("lastfm.language", consts.DefaultInfoLanguage)
