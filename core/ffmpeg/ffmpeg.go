@@ -39,7 +39,6 @@ type TranscodeOptions struct {
 	BitDepth    int
 	Offset      int
 	Duration    float32
-	SpatialADTS bool
 }
 
 type AudioProbeResult struct {
@@ -1093,16 +1092,7 @@ func buildSpatialFFmpegArgs(opts TranscodeOptions, inputPath string, encoder str
 	if opts.Channels > 0 && opts.Channels <= 2 {
 		args = append(args, "-ac", strconv.Itoa(opts.Channels))
 	}
-	if opts.SpatialADTS {
-		args = append(args,
-			"-flush_packets", "1",
-			"-f", "adts",
-			"-",
-		)
-		return args
-	}
 	args = append(args,
-		"-metadata", "comment=0123456789abcdef0123456789abcdef",
 		"-movflags", "empty_moov+default_base_moof+skip_trailer",
 		"-frag_duration", "1024000",
 		"-flush_packets", "1",
@@ -1135,11 +1125,23 @@ const (
 	fmp4HeaderPrefixSize = 2048
 )
 
+var m4aFtypBox = []byte{
+	0x00, 0x00, 0x00, 0x24,
+	'f', 't', 'y', 'p',
+	'M', '4', 'A', ' ',
+	0x00, 0x00, 0x00, 0x01,
+	'M', '4', 'A', ' ',
+	'm', 'p', '4', '2',
+	'i', 's', 'o', 'm',
+	'i', 's', 'o', '5',
+	'i', 's', 'o', '6',
+}
+
 func spatialFMP4Stride(bitRate int) int64 {
 	if bitRate <= 0 {
 		bitRate = 256
 	}
-	s := int64(math.Ceil(float64(bitRate)*128.0*1.08)) + 1024
+	s := int64(math.Ceil(float64(bitRate)*128.0*1.20)) + 1024
 	if s < 8192 {
 		s = 8192
 	}
@@ -1161,13 +1163,14 @@ func buildFixedStrideSIDX(durationSec float32, stride int64) ([]byte, int) {
 	if segCount > math.MaxUint16 {
 		segCount = math.MaxUint16
 	}
-	boxSize := 32 + 12*segCount
+	boxSize := 40 + 12*segCount
 	sidx := make([]byte, boxSize)
 	binary.BigEndian.PutUint32(sidx[0:4], uint32(boxSize))
 	copy(sidx[4:8], "sidx")
+	binary.BigEndian.PutUint32(sidx[8:12], 0x01000000)
 	binary.BigEndian.PutUint32(sidx[12:16], 1)
 	binary.BigEndian.PutUint32(sidx[16:20], fmp4SIDXTimescale)
-	binary.BigEndian.PutUint16(sidx[30:32], uint16(segCount))
+	binary.BigEndian.PutUint16(sidx[38:40], uint16(segCount))
 	refSize := uint32(stride) & 0x7fffffff
 	rem := totalSamples
 	for i := range segCount {
@@ -1176,7 +1179,7 @@ func buildFixedStrideSIDX(durationSec float32, stride int64) ([]byte, int) {
 			dur = rem
 		}
 		rem -= dur
-		off := 32 + i*12
+		off := 40 + i*12
 		binary.BigEndian.PutUint32(sidx[off:off+4], refSize)
 		binary.BigEndian.PutUint32(sidx[off+4:off+8], uint32(dur))
 		binary.BigEndian.PutUint32(sidx[off+8:off+12], 0x90000000)
@@ -1263,14 +1266,13 @@ func (p *fmp4DurationPatcher) loadAndPatch() error {
 	for len(p.buf) < maxHeaderBytes {
 		boxType, box, err := readMP4Box(p.src)
 		if len(box) > 0 {
+			if boxType == "ftyp" && err == nil {
+				p.buf = append(p.buf, m4aFtypBox...)
+				continue
+			}
 			if boxType == "moov" && err == nil {
-				p.buf = append(p.buf, patchMoovMEHD(box, p.duration)...)
-				if pad := fmp4HeaderPrefixSize - len(p.buf); pad >= 8 {
-					freeBox := make([]byte, pad)
-					binary.BigEndian.PutUint32(freeBox[0:4], uint32(pad))
-					copy(freeBox[4:8], "free")
-					p.buf = append(p.buf, freeBox...)
-				}
+				targetMoov := max(fmp4HeaderPrefixSize-len(p.buf), 0)
+				p.buf = append(p.buf, patchFMP4Moov(box, p.duration, targetMoov)...)
 				if sidx, _ := buildFixedStrideSIDX(p.duration, p.stride); len(sidx) > 0 {
 					p.buf = append(p.buf, sidx...)
 				}
@@ -1320,13 +1322,89 @@ func (p *fmp4DurationPatcher) loadNextFragment() error {
 	return nextErr
 }
 
-func patchMoovMEHD(moov []byte, durationSec float32) []byte {
+func patchTrakDurations(trak []byte, mvhdDur uint64, durationSec float32) []byte {
+	buf := slices.Clone(trak)
+	for pos := 8; pos+8 <= len(buf); {
+		sz := int(binary.BigEndian.Uint32(buf[pos : pos+4]))
+		if sz < 8 || pos+sz > len(buf) {
+			break
+		}
+		switch string(buf[pos+4 : pos+8]) {
+		case "tkhd":
+			ver := buf[pos+8]
+			if ver == 0 && sz >= 32 && mvhdDur <= math.MaxUint32 {
+				binary.BigEndian.PutUint32(buf[pos+28:pos+32], uint32(mvhdDur))
+			} else if ver == 1 && sz >= 44 {
+				binary.BigEndian.PutUint64(buf[pos+36:pos+44], mvhdDur)
+			}
+		case "mdia":
+			for mpos := pos + 8; mpos+8 <= pos+sz; {
+				msz := int(binary.BigEndian.Uint32(buf[mpos : mpos+4]))
+				if msz < 8 || mpos+msz > pos+sz {
+					break
+				}
+				if string(buf[mpos+4:mpos+8]) == "mdhd" {
+					ver := buf[mpos+8]
+					if ver == 0 && msz >= 28 {
+						mdTS := binary.BigEndian.Uint32(buf[mpos+20 : mpos+24])
+						if mdTS > 0 {
+							mdDur := uint64(math.Round(float64(durationSec) * float64(mdTS)))
+							if mdDur <= math.MaxUint32 {
+								binary.BigEndian.PutUint32(buf[mpos+24:mpos+28], uint32(mdDur))
+							}
+						}
+					} else if ver == 1 && msz >= 40 {
+						mdTS := binary.BigEndian.Uint32(buf[mpos+28 : mpos+32])
+						if mdTS > 0 {
+							mdDur := uint64(math.Round(float64(durationSec) * float64(mdTS)))
+							binary.BigEndian.PutUint64(buf[mpos+32:mpos+40], mdDur)
+						}
+					}
+					break
+				}
+				mpos += msz
+			}
+		}
+		pos += sz
+	}
+	return buf
+}
+
+func patchFMP4Moov(moov []byte, durationSec float32, targetSize int) []byte {
 	if len(moov) < 16 || durationSec <= 0 {
 		return moov
 	}
 	var timescale uint32
-	mvexPos, mvexSize := -1, 0
-	udtaPos, udtaSize := -1, 0
+	for pos := 8; pos+8 <= len(moov); {
+		sz := int(binary.BigEndian.Uint32(moov[pos : pos+4]))
+		if sz < 8 || pos+sz > len(moov) {
+			return moov
+		}
+		if string(moov[pos+4:pos+8]) == "mvhd" {
+			if sz >= 28 && moov[pos+8] == 0 {
+				timescale = binary.BigEndian.Uint32(moov[pos+20 : pos+24])
+			} else if sz >= 40 && moov[pos+8] == 1 {
+				timescale = binary.BigEndian.Uint32(moov[pos+28 : pos+32])
+			}
+			break
+		}
+		pos += sz
+	}
+	if timescale == 0 {
+		return moov
+	}
+	dur := uint64(math.Round(float64(durationSec) * float64(timescale)))
+	if dur == 0 {
+		return moov
+	}
+
+	capSize := len(moov) + 20
+	if targetSize > capSize {
+		capSize = targetSize
+	}
+	out := make([]byte, 0, capSize)
+	out = append(out, moov[:8]...)
+	var newMvex []byte
 
 	for pos := 8; pos+8 <= len(moov); {
 		sz := int(binary.BigEndian.Uint32(moov[pos : pos+4]))
@@ -1334,90 +1412,58 @@ func patchMoovMEHD(moov []byte, durationSec float32) []byte {
 			return moov
 		}
 		typ := string(moov[pos+4 : pos+8])
+		child := moov[pos : pos+sz]
 		switch typ {
 		case "mvhd":
-			if sz >= 28 && moov[pos+8] == 0 {
-				timescale = binary.BigEndian.Uint32(moov[pos+20 : pos+24])
-			} else if sz >= 40 && moov[pos+8] == 1 {
-				timescale = binary.BigEndian.Uint32(moov[pos+28 : pos+32])
+			mb := slices.Clone(child)
+			if mb[8] == 0 && sz >= 28 && dur <= math.MaxUint32 {
+				binary.BigEndian.PutUint32(mb[24:28], uint32(dur))
+			} else if mb[8] == 1 && sz >= 40 {
+				binary.BigEndian.PutUint64(mb[32:40], dur)
 			}
+			out = append(out, mb...)
+		case "trak":
+			out = append(out, patchTrakDurations(child, dur, durationSec)...)
 		case "mvex":
-			mvexPos = pos
-			mvexSize = sz
-		case "udta":
-			udtaPos = pos
-			udtaSize = sz
-		}
-		pos += sz
-	}
-
-	if timescale == 0 || mvexPos < 0 {
-		return moov
-	}
-
-	dur := uint64(math.Round(float64(durationSec) * float64(timescale)))
-	if dur == 0 {
-		return moov
-	}
-
-	for pos := mvexPos + 8; pos+8 <= mvexPos+mvexSize; {
-		sz := int(binary.BigEndian.Uint32(moov[pos : pos+4]))
-		if sz < 8 || pos+sz > mvexPos+mvexSize {
-			break
-		}
-		if string(moov[pos+4:pos+8]) == "mehd" {
-			out := slices.Clone(moov)
-			if sz >= 16 && out[pos+8] == 0 && dur <= math.MaxUint32 {
-				binary.BigEndian.PutUint32(out[pos+12:pos+16], uint32(dur))
-				return out
-			}
-			if sz >= 20 && out[pos+8] == 1 {
-				binary.BigEndian.PutUint64(out[pos+12:pos+20], dur)
-				return out
-			}
-			return moov
-		}
-		pos += sz
-	}
-
-	if dur > math.MaxUint32 {
-		return moov
-	}
-	mehd := make([]byte, 16)
-	binary.BigEndian.PutUint32(mehd[0:4], 16)
-	copy(mehd[4:8], "mehd")
-	binary.BigEndian.PutUint32(mehd[12:16], uint32(dur))
-
-	newMvex := make([]byte, 0, mvexSize+16)
-	newMvex = append(newMvex, moov[mvexPos:mvexPos+8]...)
-	binary.BigEndian.PutUint32(newMvex[0:4], uint32(mvexSize+16))
-	newMvex = append(newMvex, mehd...)
-	newMvex = append(newMvex, moov[mvexPos+8:mvexPos+mvexSize]...)
-
-	absorbUdta := udtaPos > 0 && (udtaSize == 16 || udtaSize >= 24)
-	out := make([]byte, 0, len(moov)+16)
-	out = append(out, moov[:8]...)
-	for pos := 8; pos+8 <= len(moov); {
-		sz := int(binary.BigEndian.Uint32(moov[pos : pos+4]))
-		switch pos {
-		case mvexPos:
-			out = append(out, newMvex...)
-		case udtaPos:
-			if absorbUdta {
-				if freeSize := udtaSize - 16; freeSize >= 8 {
-					freeBox := make([]byte, freeSize)
-					binary.BigEndian.PutUint32(freeBox[0:4], uint32(freeSize))
-					copy(freeBox[4:8], "free")
-					out = append(out, freeBox...)
+			mehd := make([]byte, 20)
+			binary.BigEndian.PutUint32(mehd[0:4], 20)
+			copy(mehd[4:8], "mehd")
+			binary.BigEndian.PutUint32(mehd[8:12], 0x01000000)
+			binary.BigEndian.PutUint64(mehd[12:20], dur)
+			mv := make([]byte, 0, len(child)+20)
+			mv = append(mv, child[:8]...)
+			mv = append(mv, mehd...)
+			for mpos := 8; mpos+8 <= len(child); {
+				msz := int(binary.BigEndian.Uint32(child[mpos : mpos+4]))
+				if msz < 8 || mpos+msz > len(child) {
+					break
 				}
-			} else {
-				out = append(out, moov[pos:pos+sz]...)
+				if string(child[mpos+4:mpos+8]) != "mehd" {
+					mv = append(mv, child[mpos:mpos+msz]...)
+				}
+				mpos += msz
 			}
+			binary.BigEndian.PutUint32(mv[0:4], uint32(len(mv)))
+			newMvex = mv
+		case "udta":
 		default:
-			out = append(out, moov[pos:pos+sz]...)
+			out = append(out, child...)
 		}
 		pos += sz
 	}
+
+	if newMvex == nil {
+		return moov
+	}
+	if targetSize > 0 {
+		if pad := targetSize - (len(out) + len(newMvex)); pad >= 8 {
+			freeBox := make([]byte, pad)
+			binary.BigEndian.PutUint32(freeBox[0:4], uint32(pad))
+			copy(freeBox[4:8], "free")
+			out = append(out, freeBox...)
+		}
+	}
+	out = append(out, newMvex...)
 	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
 	return out
 }
@@ -1551,10 +1597,8 @@ func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOpti
 	}()
 
 	var reader io.Reader = pr
-	if !opts.SpatialADTS {
-		if remaining := opts.Duration - float32(opts.Offset); remaining > 0 {
-			reader = newFMP4DurationPatcher(pr, remaining, opts.BitRate)
-		}
+	if remaining := opts.Duration - float32(opts.Offset); remaining > 0 {
+		reader = newFMP4DurationPatcher(pr, remaining, opts.BitRate)
 	}
 	return &spatialPipeCmd{
 		r:      reader,
@@ -1775,6 +1819,11 @@ func (e *ffmpeg) transcodeSpatialParallelWithMPV(ctx context.Context, mPath, ffP
 						buf.Grow(int(targetBytes))
 					}
 					tail, reachedEOF, segErr := runSpatialMPVSegment(segCtx, mPath, args, &buf, targetBytes, fadeBytes)
+					if segErr != nil && segCtx.Err() == nil {
+						buf.Reset()
+						fallbackArgs := buildSpatialMPVSegmentArgs(opts, mPath, "/dev/fd/3", seg.startSec, lengthSec, false)
+						tail, reachedEOF, segErr = runSpatialMPVSegment(segCtx, mPath, fallbackArgs, &buf, targetBytes, fadeBytes)
+					}
 					results[idx] <- spatialSegResult{
 						data:       buf.Bytes(),
 						tail:       tail,
@@ -1863,10 +1912,8 @@ func (e *ffmpeg) transcodeSpatialParallelWithMPV(ctx context.Context, mPath, ffP
 	}()
 
 	var reader io.Reader = pr
-	if !opts.SpatialADTS {
-		if remaining := opts.Duration - float32(opts.Offset); remaining > 0 {
-			reader = newFMP4DurationPatcher(pr, remaining, opts.BitRate)
-		}
+	if remaining := opts.Duration - float32(opts.Offset); remaining > 0 {
+		reader = newFMP4DurationPatcher(pr, remaining, opts.BitRate)
 	}
 	return &spatialPipeCmd{
 		r:      reader,
@@ -1947,10 +1994,8 @@ func (e *ffmpeg) transcodeSpatialWithMPVTempPCM(ctx context.Context, mPath, ffPa
 	}()
 
 	var reader io.Reader = pr
-	if !opts.SpatialADTS {
-		if remaining := opts.Duration - float32(opts.Offset); remaining > 0 {
-			reader = newFMP4DurationPatcher(pr, remaining, opts.BitRate)
-		}
+	if remaining := opts.Duration - float32(opts.Offset); remaining > 0 {
+		reader = newFMP4DurationPatcher(pr, remaining, opts.BitRate)
 	}
 	return &spatialPipeCmd{
 		r:      reader,
