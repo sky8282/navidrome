@@ -2,10 +2,12 @@ package stream
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"os"
@@ -40,11 +42,161 @@ func NewMediaStreamer(ds model.DataStore, t ffmpeg.FFmpeg, cache TranscodingCach
 	}
 }
 
+const spatialIdleCancelGrace = 8 * time.Second
+
+type spatialTranscodeState struct {
+	user      string
+	key       string
+	id        uint64
+	cancel    context.CancelFunc
+	readers   int
+	idleTimer *time.Timer
+}
+
+type spatialReaderCloser struct {
+	io.ReadCloser
+	once    sync.Once
+	onClose func()
+}
+
+func (c *spatialReaderCloser) Close() error {
+	err := c.ReadCloser.Close()
+	c.once.Do(c.onClose)
+	return err
+}
+
 type mediaStreamer struct {
-	ds         model.DataStore
-	transcoder ffmpeg.FFmpeg
-	cache      cache.FileCache
-	limiter    TranscodeLimiter
+	ds            model.DataStore
+	transcoder    ffmpeg.FFmpeg
+	cache         cache.FileCache
+	limiter       TranscodeLimiter
+	spatialMu     sync.Mutex
+	spatialSeq    uint64
+	activeSpatial map[string]*spatialTranscodeState
+}
+
+func (ms *mediaStreamer) acquireSpatialReader(user, key string) {
+	ms.spatialMu.Lock()
+	defer ms.spatialMu.Unlock()
+	if ms.activeSpatial == nil {
+		ms.activeSpatial = make(map[string]*spatialTranscodeState)
+	}
+	st, ok := ms.activeSpatial[key]
+	if !ok {
+		st = &spatialTranscodeState{user: user, key: key}
+		ms.activeSpatial[key] = st
+	}
+	st.readers++
+	if st.idleTimer != nil {
+		st.idleTimer.Stop()
+		st.idleTimer = nil
+	}
+}
+
+func (ms *mediaStreamer) releaseSpatialReader(key string) {
+	ms.spatialMu.Lock()
+	st, ok := ms.activeSpatial[key]
+	if !ok {
+		ms.spatialMu.Unlock()
+		return
+	}
+	if st.readers > 0 {
+		st.readers--
+	}
+	if st.readers > 0 {
+		ms.spatialMu.Unlock()
+		return
+	}
+	if st.cancel == nil {
+		delete(ms.activeSpatial, key)
+		ms.spatialMu.Unlock()
+		return
+	}
+	id := st.id
+	if st.idleTimer != nil {
+		st.idleTimer.Stop()
+	}
+	st.idleTimer = time.AfterFunc(spatialIdleCancelGrace, func() {
+		ms.spatialMu.Lock()
+		cur, exists := ms.activeSpatial[key]
+		if !exists || cur.id != id || cur.readers > 0 {
+			ms.spatialMu.Unlock()
+			return
+		}
+		cancel := cur.cancel
+		delete(ms.activeSpatial, key)
+		ms.spatialMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	})
+	ms.spatialMu.Unlock()
+}
+
+func (ms *mediaStreamer) cancelIdleOtherSpatial(user, currentKey string) {
+	if user == "" {
+		return
+	}
+	var toCancel []context.CancelFunc
+	ms.spatialMu.Lock()
+	for k, st := range ms.activeSpatial {
+		if st.user == user && k != currentKey && st.readers == 0 {
+			if st.idleTimer != nil {
+				st.idleTimer.Stop()
+				st.idleTimer = nil
+			}
+			if st.cancel != nil {
+				toCancel = append(toCancel, st.cancel)
+			}
+			delete(ms.activeSpatial, k)
+		}
+	}
+	ms.spatialMu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
+	}
+}
+
+func (ms *mediaStreamer) registerSpatial(user, key string, cancel context.CancelFunc) uint64 {
+	ms.spatialMu.Lock()
+	if ms.activeSpatial == nil {
+		ms.activeSpatial = make(map[string]*spatialTranscodeState)
+	}
+	ms.spatialSeq++
+	id := ms.spatialSeq
+	st, ok := ms.activeSpatial[key]
+	if !ok {
+		st = &spatialTranscodeState{user: user, key: key}
+		ms.activeSpatial[key] = st
+	}
+	st.user = user
+	st.id = id
+	st.cancel = cancel
+	if st.idleTimer != nil {
+		st.idleTimer.Stop()
+		st.idleTimer = nil
+	}
+	ms.spatialMu.Unlock()
+	return id
+}
+
+func (ms *mediaStreamer) unregisterSpatial(key string, id uint64) {
+	if id == 0 {
+		return
+	}
+	ms.spatialMu.Lock()
+	if st, ok := ms.activeSpatial[key]; ok && st.id == id {
+		if st.idleTimer != nil {
+			st.idleTimer.Stop()
+			st.idleTimer = nil
+		}
+		st.cancel = nil
+		st.id = 0
+		if st.readers == 0 {
+			delete(ms.activeSpatial, key)
+		}
+	}
+	ms.spatialMu.Unlock()
 }
 
 type streamJob struct {
@@ -58,6 +210,16 @@ type streamJob struct {
 	bitDepth    int
 	channels    int
 	offset      int
+	spatialADTS bool
+}
+
+func isSpatialADTSClient(ctx context.Context) bool {
+	if p, ok := request.PlayerFrom(ctx); ok {
+		if strings.EqualFold(p.Client, "imusic") || strings.Contains(strings.ToLower(p.UserAgent), "echospace") {
+			return true
+		}
+	}
+	return false
 }
 
 func (j *streamJob) Key() string {
@@ -68,7 +230,11 @@ func (j *streamJob) Key() string {
 		if cfg.SpatialHRTF != "" {
 			hrtfName = filepath.Base(cfg.SpatialHRTF)
 		}
-		return fmt.Sprintf("%s.spatial.%s.%s.%s.%d.%s", base, cfg.SpatialOutput, cfg.SpatialEngine, cfg.SpatialMode, cfg.SpatialDialogueEnhancement, hrtfName)
+		container := "fmp4sidx"
+		if j.spatialADTS {
+			container = "adts"
+		}
+		return fmt.Sprintf("%s.spatial.%s.%s.%s.%s.%d.%s", base, container, cfg.SpatialOutput, cfg.SpatialEngine, cfg.SpatialMode, cfg.SpatialDialogueEnhancement, hrtfName)
 	}
 	return base
 }
@@ -97,6 +263,7 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 	filePath := mf.AbsolutePath()
 
 	if format == "raw" {
+		ms.cancelIdleOtherSpatial(userName(ctx), "")
 		log.Debug(ctx, "Streaming RAW file", "id", mf.ID, "path", filePath,
 			"requestBitrate", req.BitRate, "requestFormat", req.Format, "requestOffset", req.Offset,
 			"originalBitrate", mf.BitRate, "originalFormat", mf.Suffix,
@@ -141,6 +308,8 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 		}
 	}
 
+	isSpatial := isSpatialToAAC(sourceCodec, format)
+	spatialADTS := isSpatial && isSpatialADTSClient(ctx)
 	job := &streamJob{
 		ms:          ms,
 		mf:          mf,
@@ -152,12 +321,19 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 		bitDepth:    req.BitDepth,
 		channels:    channels,
 		offset:      req.Offset,
+		spatialADTS: spatialADTS,
+	}
+	spatialUser := userName(ctx)
+	jobKey := job.Key()
+	ms.cancelIdleOtherSpatial(spatialUser, jobKey)
+	if isSpatial {
+		ms.acquireSpatialReader(spatialUser, jobKey)
 	}
 	r, err := ms.cache.Get(ctx, job)
 	if err != nil {
-		// Rate-limit rejections are already logged at warn level by the
-		// producer; treating them as cache failures here would both
-		// double-log and mask actual cache problems.
+		if isSpatial {
+			ms.releaseSpatialReader(jobKey)
+		}
 		if !errors.Is(err, ErrTooManyTranscodes) {
 			log.Error(ctx, "Error accessing transcoding cache", "id", mf.ID, err)
 		}
@@ -165,7 +341,7 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 	}
 	cached = r.Cached
 
-	if r.Seeker == nil && shouldMaterializeSeekable(format, mf.Duration) {
+	if r.Seeker == nil && !isSpatial && shouldMaterializeSeekable(format, mf.Duration) {
 		seekable, mErr := materializeSeekableStream(r, format)
 		if mErr != nil {
 			_ = r.Close()
@@ -176,8 +352,24 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 		s.ReadCloser = seekable
 		s.Seeker = seekable
 	} else {
-		s.ReadCloser = r
+		if isSpatial && r.Seeker == nil {
+			s.ReadCloser = &spatialReaderCloser{
+				ReadCloser: r,
+				onClose: func() {
+					ms.releaseSpatialReader(jobKey)
+				},
+			}
+		} else {
+			if isSpatial {
+				ms.releaseSpatialReader(jobKey)
+			}
+			s.ReadCloser = r
+		}
 		s.Seeker = r.Seeker
+	}
+
+	if isSpatial && !spatialADTS {
+		s.format = "m4a"
 	}
 
 	log.Debug(ctx, "Streaming TRANSCODED file", "id", mf.ID, "path", filePath,
@@ -237,17 +429,325 @@ type Stream struct {
 	io.Seeker
 }
 
-func (s *Stream) Seekable() bool      { return s.Seeker != nil }
-func (s *Stream) Duration() float32   { return s.mf.Duration }
-func (s *Stream) ContentType() string { return mime.TypeByExtension("." + s.format) }
-func (s *Stream) Name() string        { return s.mf.Title + "." + s.format }
-func (s *Stream) ModTime() time.Time  { return s.mf.UpdatedAt }
+func (s *Stream) Seekable() bool    { return s.Seeker != nil }
+func (s *Stream) Duration() float32 { return s.mf.Duration }
+func (s *Stream) ContentType() string {
+	if s.format == "m4a" {
+		return "audio/mp4"
+	}
+	if s.format == "aac" {
+		return "audio/aac"
+	}
+	return mime.TypeByExtension("." + s.format)
+}
+func (s *Stream) Name() string       { return s.mf.Title + "." + s.format }
+func (s *Stream) ModTime() time.Time { return s.mf.UpdatedAt }
 
 // EstimatedContentLength returns the expected size of the transcoded output, from the part of the track
 // after the requested offset. It returns 0 when the track has no duration left to estimate from.
 func (s *Stream) EstimatedContentLength() int64 {
 	remaining := max(float64(s.mf.Duration)-float64(max(s.offset, 0)), 0)
 	return int64(remaining * float64(s.bitRate) * 1000 / 8)
+}
+
+func (s *Stream) estimatedFMP4Size() int64 {
+	remaining := float64(s.mf.Duration - float32(max(s.offset, 0)))
+	if remaining <= 0 || s.bitRate <= 0 {
+		return 0
+	}
+	stride := int64(math.Ceil(float64(s.bitRate)*128.0*1.08)) + 1024
+	if stride < 8192 {
+		stride = 8192
+	}
+	stride = (stride + 15) &^ 15
+	totalSamples := int64(math.Round(remaining * 48000))
+	segCount := max((totalSamples+49152-1)/49152, 1)
+	if segCount > math.MaxUint16 {
+		segCount = math.MaxUint16
+	}
+	sidxSize := 32 + 12*segCount
+	return 2048 + sidxSize + segCount*stride
+}
+
+func parseSingleByteRange(rangeHeader string, total int64) (int64, int64, bool) {
+	trimmed := strings.TrimSpace(rangeHeader)
+	if total <= 0 || len(trimmed) < 6 || !strings.EqualFold(trimmed[:6], "bytes=") {
+		return 0, 0, false
+	}
+	spec := strings.TrimSpace(trimmed[6:])
+	if strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	startStr, endStr, found := strings.Cut(spec, "-")
+	if !found {
+		return 0, 0, false
+	}
+	startStr = strings.TrimSpace(startStr)
+	endStr = strings.TrimSpace(endStr)
+	if startStr == "" {
+		suffix, err := strconv.ParseInt(endStr, 10, 64)
+		if err != nil || suffix <= 0 {
+			return 0, 0, false
+		}
+		return max(total-suffix, 0), total - 1, true
+	}
+	start, err := strconv.ParseInt(startStr, 10, 64)
+	if err != nil || start < 0 || start >= total {
+		return 0, 0, false
+	}
+	if endStr == "" {
+		return start, total - 1, true
+	}
+	end, err := strconv.ParseInt(endStr, 10, 64)
+	if err != nil || end < start {
+		return 0, 0, false
+	}
+	if end >= total {
+		end = total - 1
+	}
+	return start, end, true
+}
+
+func writeMP4FreePadding(w http.ResponseWriter, gap int64) (int64, error) {
+	if gap <= 0 {
+		return 0, nil
+	}
+	var written int64
+	if gap >= 8 && gap <= math.MaxUint32 {
+		var hdr [8]byte
+		binary.BigEndian.PutUint32(hdr[0:4], uint32(gap))
+		copy(hdr[4:8], "free")
+		nw, err := w.Write(hdr[:])
+		written += int64(nw)
+		if err != nil {
+			return written, err
+		}
+		gap -= 8
+	}
+	if gap > 0 {
+		n, err := io.CopyN(w, zeroReader{}, gap)
+		written += n
+		if err != nil {
+			return written, err
+		}
+	}
+	return written, nil
+}
+
+func (s *Stream) serveLiveFMP4Range(ctx context.Context, w http.ResponseWriter, r *http.Request, total int64) (int64, error) {
+	start, end, ok := parseSingleByteRange(r.Header.Get("Range"), total)
+	if !ok {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", total))
+		http.Error(w, http.StatusText(http.StatusRequestedRangeNotSatisfiable), http.StatusRequestedRangeNotSatisfiable)
+		return -1, nil
+	}
+
+	want := end - start + 1
+	id := s.mf.ID
+	rc := http.NewResponseController(w)
+	startedAt := time.Now()
+	log.Debug(ctx, "Live fMP4 range requested", "id", id, "range", r.Header.Get("Range"), "start", start, "end", end, "total", total)
+
+	if start > 0 {
+		if total-start <= 256 {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Type", s.ContentType())
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+			w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusPartialContent)
+			n, err := io.CopyN(w, zeroReader{}, want)
+			_ = rc.Flush()
+			log.Debug(ctx, "Live fMP4 tail probe served with zero padding", "id", id, "start", start, "end", end, "total", total, "sentBytes", n, "elapsed", time.Since(startedAt))
+			if err != nil {
+				panic(http.ErrAbortHandler)
+			}
+			return n, nil
+		}
+		skipped, err := io.CopyN(io.Discard, s, start)
+		if err != nil && err != io.EOF {
+			log.Error(ctx, "Error skipping live transcoded stream to range start", "id", id, "start", start, err)
+			return 0, fmt.Errorf("skipping transcoded file: %w", err)
+		}
+		if skipped < start {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Type", s.ContentType())
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+			w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusPartialContent)
+			n, err := io.CopyN(w, zeroReader{}, want)
+			_ = rc.Flush()
+			if err != nil {
+				panic(http.ErrAbortHandler)
+			}
+			return n, nil
+		}
+	}
+
+	buf := make([]byte, 32*1024)
+	firstLen := int(min(int64(len(buf)), want))
+	nr, rErr := s.Read(buf[:firstLen])
+	if nr == 0 {
+		if rErr != nil && rErr != io.EOF {
+			log.Error(ctx, "Error reading live transcoded stream", "id", id, rErr)
+			return 0, fmt.Errorf("sending transcoded file: %w", rErr)
+		}
+		return 0, nil
+	}
+
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Type", s.ContentType())
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+	w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusPartialContent)
+
+	var c int64
+	nw, wErr := w.Write(buf[:nr])
+	if nw > 0 {
+		c += int64(nw)
+		_ = rc.Flush()
+		log.Debug(ctx, "Live fMP4 first chunk flushed", "id", id, "range", r.Header.Get("Range"), "firstBytes", nw, "total", total, "ttfb", time.Since(startedAt))
+	}
+	if wErr != nil || nr != nw {
+		panic(http.ErrAbortHandler)
+	}
+	if rErr != nil && rErr != io.EOF {
+		log.Error(ctx, "Error sending live transcoded file", "id", id, rErr)
+		panic(http.ErrAbortHandler)
+	}
+
+	eof := rErr == io.EOF
+	logged64K := c >= 64*1024
+	logged512K := c >= 512*1024
+	for c < want && !eof {
+		toRead := int(min(int64(len(buf)), want-c))
+		n, err := s.Read(buf[:toRead])
+		if n > 0 {
+			wn, wErr := w.Write(buf[:n])
+			if wn > 0 {
+				c += int64(wn)
+				_ = rc.Flush()
+				if !logged64K && c >= 64*1024 {
+					logged64K = true
+					log.Debug(ctx, "Live fMP4 milestone", "id", id, "milestone", "64KB", "sentBytes", c, "elapsed", time.Since(startedAt))
+				}
+				if !logged512K && c >= 512*1024 {
+					logged512K = true
+					log.Debug(ctx, "Live fMP4 milestone", "id", id, "milestone", "512KB", "sentBytes", c, "elapsed", time.Since(startedAt))
+				}
+			}
+			if wErr != nil || n != wn {
+				panic(http.ErrAbortHandler)
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				eof = true
+				break
+			}
+			log.Error(ctx, "Error sending live transcoded file", "id", id, err)
+			panic(http.ErrAbortHandler)
+		}
+	}
+
+	if c < want {
+		pad, padErr := writeMP4FreePadding(w, want-c)
+		c += pad
+		_ = rc.Flush()
+		if padErr != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+
+	log.Debug(ctx, "Live fMP4 range completed", "id", id, "sentBytes", c, "elapsed", time.Since(startedAt))
+	return c, nil
+}
+
+func (s *Stream) serveLiveFMP4Full(ctx context.Context, w http.ResponseWriter, total int64) (int64, error) {
+	id := s.mf.ID
+	rc := http.NewResponseController(w)
+	startedAt := time.Now()
+	log.Debug(ctx, "Live fMP4 full stream requested", "id", id, "total", total)
+
+	buf := make([]byte, 32*1024)
+	firstLen := int(min(int64(len(buf)), total))
+	nr, rErr := s.Read(buf[:firstLen])
+	if nr == 0 {
+		if rErr != nil && rErr != io.EOF {
+			log.Error(ctx, "Error reading live transcoded stream", "id", id, rErr)
+			return 0, fmt.Errorf("sending transcoded file: %w", rErr)
+		}
+		return 0, nil
+	}
+
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Type", s.ContentType())
+	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	var c int64
+	nw, wErr := w.Write(buf[:nr])
+	if nw > 0 {
+		c += int64(nw)
+		_ = rc.Flush()
+		log.Debug(ctx, "Live fMP4 first chunk flushed", "id", id, "range", "full", "firstBytes", nw, "total", total, "ttfb", time.Since(startedAt))
+	}
+	if wErr != nil || nr != nw {
+		panic(http.ErrAbortHandler)
+	}
+	if rErr != nil && rErr != io.EOF {
+		log.Error(ctx, "Error sending live transcoded file", "id", id, rErr)
+		panic(http.ErrAbortHandler)
+	}
+
+	eof := rErr == io.EOF
+	logged64K := c >= 64*1024
+	logged512K := c >= 512*1024
+	for c < total && !eof {
+		toRead := int(min(int64(len(buf)), total-c))
+		n, err := s.Read(buf[:toRead])
+		if n > 0 {
+			wn, wErr := w.Write(buf[:n])
+			if wn > 0 {
+				c += int64(wn)
+				_ = rc.Flush()
+				if !logged64K && c >= 64*1024 {
+					logged64K = true
+					log.Debug(ctx, "Live fMP4 milestone", "id", id, "milestone", "64KB", "sentBytes", c, "elapsed", time.Since(startedAt))
+				}
+				if !logged512K && c >= 512*1024 {
+					logged512K = true
+					log.Debug(ctx, "Live fMP4 milestone", "id", id, "milestone", "512KB", "sentBytes", c, "elapsed", time.Since(startedAt))
+				}
+			}
+			if wErr != nil || n != wn {
+				panic(http.ErrAbortHandler)
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				eof = true
+				break
+			}
+			log.Error(ctx, "Error sending live transcoded file", "id", id, err)
+			panic(http.ErrAbortHandler)
+		}
+	}
+
+	if c < total {
+		pad, padErr := writeMP4FreePadding(w, total-c)
+		c += pad
+		_ = rc.Flush()
+		if padErr != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+
+	log.Debug(ctx, "Live fMP4 full stream completed", "id", id, "sentBytes", c, "elapsed", time.Since(startedAt))
+	return c, nil
 }
 
 // Serve writes the stream to the HTTP response. For seekable streams it uses http.ServeContent
@@ -262,17 +762,41 @@ func (s *Stream) EstimatedContentLength() int64 {
 // see a body that disagrees with the header.
 func (s *Stream) Serve(ctx context.Context, w http.ResponseWriter, r *http.Request) (int64, error) {
 	if s.Seekable() {
+		if ct := s.ContentType(); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
 		http.ServeContent(w, r, s.Name(), s.ModTime(), s)
 		return -1, nil
 	}
 
+	if s.format == "m4a" {
+		if total := s.estimatedFMP4Size(); total > 0 {
+			if r.Method == http.MethodHead {
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("Content-Type", s.ContentType())
+				w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+				w.WriteHeader(http.StatusOK)
+				return -1, nil
+			}
+			if r.Header.Get("Range") != "" {
+				return s.serveLiveFMP4Range(ctx, w, r, total)
+			}
+			return s.serveLiveFMP4Full(ctx, w, total)
+		}
+	}
+
 	w.Header().Set("Accept-Ranges", "none")
 	w.Header().Set("Content-Type", s.ContentType())
+	w.Header().Set("X-Accel-Buffering", "no")
 
-	// limit > 0 only when the body must match the declared Content-Length.
 	var limit int64
 	if req.Params(r).BoolOr("estimateContentLength", false) {
 		length := s.EstimatedContentLength()
+		if s.format == "m4a" {
+			if fmp4Len := s.estimatedFMP4Size(); fmp4Len > 0 {
+				length = fmp4Len
+			}
+		}
 		if conf.Server().DevMatchEstimatedContentLength {
 			limit = length
 		}
@@ -293,7 +817,34 @@ func (s *Stream) Serve(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	}
 
 	id := s.mf.ID
-	c, err := io.Copy(w, src)
+	rc := http.NewResponseController(w)
+	buf := make([]byte, 32*1024)
+	var c int64
+	var err error
+	for {
+		nr, rErr := src.Read(buf)
+		if nr > 0 {
+			nw, wErr := w.Write(buf[:nr])
+			if nw > 0 {
+				c += int64(nw)
+				_ = rc.Flush()
+			}
+			if wErr != nil {
+				err = wErr
+				break
+			}
+			if nr != nw {
+				err = io.ErrShortWrite
+				break
+			}
+		}
+		if rErr != nil {
+			if rErr != io.EOF {
+				err = rErr
+			}
+			break
+		}
+	}
 	if err != nil {
 		log.Error(ctx, "Error sending transcoded file", "id", id, err)
 		if c == 0 {
@@ -395,10 +946,28 @@ func NewTranscodingCache() TranscodingCache {
 			// governed by Transcoding.EnableCancellation so unchanged configs
 			// keep their previous observable behavior.
 			var transcodingCtx context.Context
-			if job.ms.limiter.Enabled() || conf.Server().Transcoding.EnableCancellation || isSpatialToAAC(job.sourceCodec, job.format) || shouldMaterializeSeekable(job.format, job.mf.Duration) {
+			var cancelTranscode context.CancelFunc
+			var spatialID uint64
+			spatialUser := userName(ctx)
+			spatialKey := job.Key()
+			isSpatial := isSpatialToAAC(job.sourceCodec, job.format)
+			if job.ms.limiter.Enabled() || (conf.Server().Transcoding.EnableCancellation && !isSpatial) {
 				transcodingCtx = ctx
 			} else {
-				transcodingCtx = request.AddValues(context.Background(), ctx)
+				transcodingCtx, cancelTranscode = context.WithTimeout(request.AddValues(context.Background(), ctx), 5*time.Minute)
+				if isSpatial {
+					spatialID = job.ms.registerSpatial(spatialUser, spatialKey, cancelTranscode)
+				}
+			}
+			origRelease := release
+			release = func() {
+				if spatialID != 0 {
+					job.ms.unregisterSpatial(spatialKey, spatialID)
+				}
+				if cancelTranscode != nil {
+					cancelTranscode()
+				}
+				origRelease()
 			}
 
 			out, err := job.ms.transcoder.Transcode(transcodingCtx, ffmpeg.TranscodeOptions{
@@ -412,6 +981,7 @@ func NewTranscodingCache() TranscodingCache {
 				Channels:    job.channels,
 				Offset:      job.offset,
 				Duration:    job.mf.Duration,
+				SpatialADTS: job.spatialADTS,
 			})
 			if err != nil {
 				release()
