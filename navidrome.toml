@@ -2,8 +2,8 @@ LOGLEVEL = "DEBUG"                  #日志级别。用于故障排除。可能�
 AUTHWINDOWLENGTH = "20s"            #身份验证速率限制的窗口长度
 SCANNER_ENABLED = false             #启用/禁用扫描仪。设置为 false 可禁用音乐库的自动扫描
 SCANNER_SCANONSTARTUP = false       #启用/禁用启动时扫描音乐库。设置为 false 禁用
-ScanSchedule = 0                    # 使用“cron”语法配置定期扫描。要完全禁用它，请将其设置为“0”
-TranscodingCacheSize = "1000MB"     # 转码缓存的大小。设置为“0”可禁用缓存
+ScanSchedule = "0"                  # 使用“cron”语法配置定期扫描。要完全禁用它，请将其设置为“0”
+TranscodingCacheSize = "5000MB"     # 转码缓存的大小。设置为“0”可禁用缓存
 #挂载多个硬盘
 MusicFolder = "/Volumes/sata/music"
 #TRANSCODING_ENABLED= false #禁用转码
@@ -12,15 +12,16 @@ PORT = "4533"
 DEFAULTLANGUAGE = "zh-Hans"                   # 设置 UI 从新浏览器登录时使用的默认语言。此值必须与 resources/
 MPVCMDTEMPLATE = "/Users/sky/Desktop/mpv"     # 用于构造 mpv 可执行文件调用的 Cmd 模板。用于自动存储塔模式
 FFmpegPath = "/opt/homebrew/bin/ffmpeg"       # ffmpeg 可执行文件的路径。当 Navidrome 找不到它，或者您想使用
-MPVPath = "/Users/sky/Desktop/mpv"            # mpv 路径，项目:https://github.com/sky8282/mpv-openJOC
+MPVPath = "/Users/sky/Desktop/mpv"            # mpv 路径
 
-Transcoding.EnableCancellation = true
+Transcoding.EnableCancellation = false
 Transcoding.SpatialEnabled = true
 Transcoding.SpatialOutput = "binaural"
 Transcoding.SpatialEngine = "auto"
 Transcoding.SpatialMode = "mid"
 Transcoding.SpatialHRTF = "hrtf/HRIR_SONICOM_48000.sofa"
 Transcoding.SpatialDialogueEnhancement = 0
+Transcoding.SpatialWorkers = 2        # 渲染的 mpv 进程数
 
 CONFIGFILE = "./navidrome.toml"       # 配置文件
 DATAFOLDER = "./data"                 # 缓存
@@ -52,17 +53,10 @@ PLUGINS_AUTORELOAD = true
 PLUGINS_LOGLEVEL = "INFO"
 PLUGINS_CACHESIZE = "500MB"
 
-TITLE = "Sunshine"
-ARTIST = "Alice feat. Bob"
-ALBUM = "Brighter Days"
-ALBUMARTIST = "Alice feat. Bob"
 Tags.artist.Aliases = [ "tpe1", "artist", "©art", "author", "iart", "album artist", "albumartist" ]
 Tags.albumartist.Aliases = [ "tpe1", "artist", "©art", "author", "iart", "album artist", "albumartist" ]
 Tags.artist.Split = ["; ", " & ", ", "]
 Tags.albumartist.Split = ["; ", " & ", ", "]
-Tags.mycustomtag.Split = ["; ", " & ", ", "]   #多艺术家分隔符
-Tags.mycustomtag.MaxLength = 2048              #标签值的长度限制。默认值为 1024 
-Tags.mycustomtag.Album = false                 #一个布尔标记，指示此标签是否适用于专辑而不是单个轨道
 SUBSONIC_APPENDSUBTITLE = true                 #在所有 Subsonic API 响应中将 subtitle 标签附加到歌曲标题
 SCANNER_GROUPALBUMRELEASES = true              # 将具有相同艺术家 + 专辑标题的专辑分组为一张专辑
 SUBSONICARTISTPARTICIPATIONS = false           # 在请求艺术家的专辑时，请包括艺术家参与的专辑
