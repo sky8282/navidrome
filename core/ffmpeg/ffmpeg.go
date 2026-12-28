@@ -919,6 +919,13 @@ func buildSpatialSegments(offset int, duration float32, workers int) []spatialSe
 	}
 	const maxChunkSec = 120.0
 	if remaining/float64(effectiveWorkers) <= maxChunkSec {
+		if effectiveWorkers == 2 {
+			seg0Dur := remaining * 0.55
+			return []spatialSegment{
+				{startSec: start, durSec: seg0Dur, isLast: false},
+				{startSec: start + seg0Dur, durSec: 0, isLast: true},
+			}
+		}
 		segDur := remaining / float64(effectiveWorkers)
 		segs := make([]spatialSegment, effectiveWorkers)
 		for i := range effectiveWorkers {
@@ -1501,17 +1508,6 @@ func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOpti
 
 	pr, pw := io.Pipe()
 
-	mCmd := exec.CommandContext(pipeCtx, mPath, mpvArgs...) // #nosec
-	mCmd.ExtraFiles = []*os.File{pcmW}
-	mCmd.Stdout = io.Discard
-	mpvStderr := &bytes.Buffer{}
-	mpvStderrWriter := &limitedWriter{buf: mpvStderr, limit: 4096}
-	if log.IsGreaterOrEqualTo(log.LevelTrace) {
-		mCmd.Stderr = io.MultiWriter(os.Stderr, mpvStderrWriter)
-	} else {
-		mCmd.Stderr = mpvStderrWriter
-	}
-
 	fCmd := exec.CommandContext(pipeCtx, ffPath, ffArgs...) // #nosec
 	fCmd.Stdin = pcmR
 	fCmd.Stdout = pw
@@ -1523,49 +1519,34 @@ func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOpti
 		fCmd.Stderr = ffStderrWriter
 	}
 
-	if err := mCmd.Start(); err != nil {
-		cancel()
-		_ = pcmR.Close()
-		_ = pcmW.Close()
-		_ = pw.Close()
-		_ = pr.Close()
-		return nil, fmt.Errorf("starting mpv: %w", err)
-	}
 	if err := fCmd.Start(); err != nil {
 		cancel()
 		_ = pcmR.Close()
 		_ = pcmW.Close()
-		_ = mCmd.Wait()
 		_ = pw.Close()
 		_ = pr.Close()
 		return nil, fmt.Errorf("starting ffmpeg: %w", err)
 	}
-
-	_ = pcmW.Close()
 	_ = pcmR.Close()
+
+	var expectedBytes int64
+	if rem := float64(opts.Duration) - float64(max(opts.Offset, 0)); rem > 0 {
+		expectedBytes = int64(math.Round(rem*spatialPCMSampleRate)) * spatialPCMBytesPerFrame
+	}
 
 	closed := &atomic.Bool{}
 	go func() {
-		mpvDone := make(chan error, 1)
+		ffDone := make(chan error, 1)
 		go func() {
-			mpvDone <- mCmd.Wait()
+			ffDone <- fCmd.Wait()
 		}()
 
-		ffErr := fCmd.Wait()
-		if ffErr != nil {
+		_, _, mpvErr := runSpatialMPVSegment(pipeCtx, mPath, mpvArgs, pcmW, 0, 0, expectedBytes)
+		_ = pcmW.Close()
+		if mpvErr != nil {
 			cancel()
 		}
-		var mpvErr error
-		select {
-		case mpvErr = <-mpvDone:
-		case <-time.After(5 * time.Second):
-			cancel()
-			if ffErr != nil {
-				mpvErr = <-mpvDone
-			} else {
-				<-mpvDone
-			}
-		}
+		ffErr := <-ffDone
 		cancel()
 
 		if closed.Load() {
@@ -1578,19 +1559,13 @@ func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOpti
 				errMsg += ": " + s
 			}
 			if mpvErr != nil {
-				if s := strings.TrimSpace(mpvStderr.String()); s != "" {
-					errMsg += " (mpv: " + s + ")"
-				}
+				errMsg += " (mpv: " + mpvErr.Error() + ")"
 			}
 			_ = pw.CloseWithError(errors.New(errMsg))
 			return
 		}
 		if mpvErr != nil {
-			errMsg := fmt.Sprintf("mpv spatial decode failed: %v", mpvErr)
-			if s := strings.TrimSpace(mpvStderr.String()); s != "" {
-				errMsg += ": " + s
-			}
-			_ = pw.CloseWithError(errors.New(errMsg))
+			_ = pw.CloseWithError(mpvErr)
 			return
 		}
 		_ = pw.Close()
@@ -1636,7 +1611,7 @@ func crossfadeF32LE(prevTail, nextHead []byte) {
 	}
 }
 
-func runSpatialMPVSegment(ctx context.Context, mPath string, args []string, dst io.Writer, targetBytes, fadeBytes int64) ([]byte, bool, error) {
+func runSpatialMPVSegment(ctx context.Context, mPath string, args []string, dst io.Writer, targetBytes, fadeBytes, expectedBytes int64) ([]byte, bool, error) {
 	segR, segW, err := os.Pipe()
 	if err != nil {
 		return nil, false, fmt.Errorf("creating segment pcm pipe: %w", err)
@@ -1662,6 +1637,34 @@ func runSpatialMPVSegment(ctx context.Context, mPath string, args []string, dst 
 	}
 	_ = segW.Close()
 
+	type pcmReadItem struct {
+		data []byte
+		err  error
+	}
+	readCh := make(chan pcmReadItem, 4)
+	stopRead := make(chan struct{})
+	go func() {
+		defer close(readCh)
+		for {
+			buf := make([]byte, 32*1024)
+			n, rErr := segR.Read(buf)
+			if n > 0 {
+				select {
+				case readCh <- pcmReadItem{data: buf[:n]}:
+				case <-stopRead:
+					return
+				}
+			}
+			if rErr != nil {
+				select {
+				case readCh <- pcmReadItem{err: rErr}:
+				case <-stopRead:
+				}
+				return
+			}
+		}
+	}()
+
 	var tail []byte
 	if targetBytes > 0 && fadeBytes > 0 {
 		tail = make([]byte, 0, fadeBytes)
@@ -1670,19 +1673,61 @@ func runSpatialMPVSegment(ctx context.Context, mPath string, args []string, dst 
 	var readErr error
 	var writeErr error
 	trimmed := false
+	eofStalled := false
+	gotAny := false
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
 
-	buf := make([]byte, 32*1024)
+readLoop:
 	for {
-		n, err := segR.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
+		var idleLimit time.Duration
+		switch {
+		case !gotAny:
+			idleLimit = 20 * time.Second
+		case targetBytes == 0 && expectedBytes > 0 && written >= int64(float64(expectedBytes)*0.94):
+			idleLimit = 1500 * time.Millisecond
+		case targetBytes == 0 && expectedBytes <= 0:
+			idleLimit = 5 * time.Second
+		default:
+			idleLimit = 10 * time.Second
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(idleLimit)
+
+		var item pcmReadItem
+		var ok bool
+		select {
+		case item, ok = <-readCh:
+			if !ok {
+				break readLoop
+			}
+		case <-timer.C:
+			if gotAny && targetBytes == 0 && (expectedBytes <= 0 || written >= int64(float64(expectedBytes)*0.94)) {
+				eofStalled = true
+			} else {
+				readErr = fmt.Errorf("mpv pcm stall after %s (written=%d, expected=%d)", idleLimit, written, expectedBytes)
+			}
+			break readLoop
+		case <-segCtx.Done():
+			readErr = segCtx.Err()
+			break readLoop
+		}
+
+		if len(item.data) > 0 {
+			gotAny = true
+			chunk := item.data
 			if targetBytes > 0 {
 				if written < targetBytes {
 					needMain := targetBytes - written
 					take := min(int64(len(chunk)), needMain)
 					if _, wErr := dst.Write(chunk[:take]); wErr != nil {
 						writeErr = wErr
-						break
+						break readLoop
 					}
 					written += take
 					chunk = chunk[take:]
@@ -1694,37 +1739,41 @@ func runSpatialMPVSegment(ctx context.Context, mPath string, args []string, dst 
 				}
 				if written >= targetBytes && int64(len(tail)) >= fadeBytes {
 					trimmed = true
-					break
+					break readLoop
 				}
 			} else {
 				if _, wErr := dst.Write(chunk); wErr != nil {
 					writeErr = wErr
-					break
+					break readLoop
 				}
 				written += int64(len(chunk))
 			}
 		}
-		if err != nil {
-			if err != io.EOF {
-				readErr = err
+		if item.err != nil {
+			if item.err != io.EOF {
+				readErr = item.err
 			}
-			break
+			break readLoop
 		}
 	}
 
-	_ = segR.Close()
-	if trimmed || writeErr != nil {
+	close(stopRead)
+	if trimmed || eofStalled || writeErr != nil || readErr != nil {
 		segCancel()
 	}
+	_ = segR.Close()
 	waitErr := mCmd.Wait()
 
+	if eofStalled {
+		log.Debug(ctx, "mpv EOF exit stalled, forcing release", "written", written, "expected", expectedBytes)
+	}
 	if writeErr != nil {
 		return nil, false, writeErr
 	}
 	if readErr != nil {
 		return nil, false, readErr
 	}
-	if !trimmed && waitErr != nil {
+	if !trimmed && !eofStalled && waitErr != nil {
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
@@ -1806,23 +1855,25 @@ func (e *ffmpeg) transcodeSpatialParallelWithMPV(ctx context.Context, mPath, ffP
 				seg := segments[idx]
 				go func() {
 					defer func() { <-sem }()
-					var targetBytes, fadeBytes int64
+					var targetBytes, fadeBytes, expectedBytes int64
 					var lengthSec float64
 					if !seg.isLast {
 						targetBytes = int64(math.Round(seg.durSec*spatialPCMSampleRate)) * spatialPCMBytesPerFrame
 						fadeBytes = spatialCrossfadeFrames * spatialPCMBytesPerFrame
 						lengthSec = seg.durSec + 0.5
+					} else if rem := float64(opts.Duration) - seg.startSec; rem > 0 {
+						expectedBytes = int64(math.Round(rem*spatialPCMSampleRate)) * spatialPCMBytesPerFrame
 					}
 					args := buildSpatialMPVSegmentArgs(opts, mPath, "/dev/fd/3", seg.startSec, lengthSec, true)
 					var buf bytes.Buffer
 					if targetBytes > 0 {
 						buf.Grow(int(targetBytes))
 					}
-					tail, reachedEOF, segErr := runSpatialMPVSegment(segCtx, mPath, args, &buf, targetBytes, fadeBytes)
+					tail, reachedEOF, segErr := runSpatialMPVSegment(segCtx, mPath, args, &buf, targetBytes, fadeBytes, expectedBytes)
 					if segErr != nil && segCtx.Err() == nil {
 						buf.Reset()
 						fallbackArgs := buildSpatialMPVSegmentArgs(opts, mPath, "/dev/fd/3", seg.startSec, lengthSec, false)
-						tail, reachedEOF, segErr = runSpatialMPVSegment(segCtx, mPath, fallbackArgs, &buf, targetBytes, fadeBytes)
+						tail, reachedEOF, segErr = runSpatialMPVSegment(segCtx, mPath, fallbackArgs, &buf, targetBytes, fadeBytes, expectedBytes)
 					}
 					results[idx] <- spatialSegResult{
 						data:       buf.Bytes(),
@@ -1836,7 +1887,7 @@ func (e *ffmpeg) transcodeSpatialParallelWithMPV(ctx context.Context, mPath, ffP
 
 		target0 := int64(math.Round(segments[0].durSec*spatialPCMSampleRate)) * spatialPCMBytesPerFrame
 		fade0 := int64(spatialCrossfadeFrames * spatialPCMBytesPerFrame)
-		prevTail, reachedEOF, mpvErr := runSpatialMPVSegment(segCtx, mPath, seg0Args, pcmW, target0, fade0)
+		prevTail, reachedEOF, mpvErr := runSpatialMPVSegment(segCtx, mPath, seg0Args, pcmW, target0, fade0, 0)
 		<-sem
 
 		if mpvErr == nil && !reachedEOF {

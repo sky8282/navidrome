@@ -626,7 +626,19 @@ func (s *Stream) serveLiveFMP4Range(ctx context.Context, w http.ResponseWriter, 
 			log.Error(ctx, "Error reading live transcoded stream", "id", id, rErr)
 			return 0, fmt.Errorf("sending transcoded file: %w", rErr)
 		}
-		return 0, nil
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", s.ContentType())
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusPartialContent)
+		pad, padErr := writeMP4FreePadding(w, want)
+		_ = rc.Flush()
+		if padErr != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return pad, nil
 	}
 
 	w.Header().Set("Accept-Ranges", "bytes")
