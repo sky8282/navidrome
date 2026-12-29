@@ -13,16 +13,16 @@
 
 English / [简体中文](./README-CN.md)
 
-# Navidrome 0.65 Custom Build Changelog (`v0.65.0-video-lyrics`)
+# Navidrome 0.65 Custom Build Changelog (`v0.65`)
 
-This fork is built on top of Navidrome 0.65. Without requiring changes to third-party clients or breaking the official WebUI and standard protocols, it enhances **cross-client bilingual word-synced lyrics**, **video direct play and real-time spatial audio (Dolby Atmos / AC-4) streaming**, and **per-track embedded cover art priority with blurred 1:1 padding for non-square video covers**.
+This fork is built on top of Navidrome 0.65. Without requiring changes to third-party clients or breaking the official WebUI and standard protocols, it enhances **cross-client bilingual word-synced lyrics**, **video direct play and backend `mpv` real-time spatial audio transcoding (AC-3 JOC / AC-4 A-JOC / AC-4 IMS)**, and **per-track embedded cover art priority with blurred 1:1 padding for non-square video covers**.</br></br>Companion spatial audio `mpv` build: https://github.com/sky8282/mpv-openJOC
 
 ## Highlights
 
 | Module | Problem Solved | Key Implementation |
 | :--- | :--- | :--- |
 | **Cross-Client Bilingual Word-Synced Lyrics** | Feishin reads `/api/song` and loses word-level timing; Amcfy Music requests `/rest/getLyricsBySongId` without `enhanced=true` and falls back to line-only lyrics | Native API middleware reconstructs 3-digit millisecond ELRC with interleaved translations for Feishin; Subsonic adds an `amcfy` branch emitting 2-digit centisecond ELRC plus `cueLine`; DS Cloud and standard OpenSubsonic v2 clients remain unaffected |
-| **Video Direct Play & Spatial Audio Streaming** | Video files risk unnecessary audio transcoding; audio-only `.mp4` containers are hard to distinguish from real videos; non-native clients cannot decode Atmos / AC-4 directly and live transcoded streams lack HTTP Range support | Caches container probes to force `raw` direct play for true videos; passes raw spatial bitstreams to native clients (Feishin / mpv) while rendering 2ch/48kHz binaural fMP4 (`audio/mp4`) with live `206` Range, fast tail probes, and idle reuse for non-native clients; materializes short AAC transcodes (`<= 1800s`) for full seeking |
+| **Video Direct Play & Backend `mpv` Spatial Audio Transcoding** | Video files risk unnecessary audio transcoding; audio-only `.mp4` containers are hard to distinguish from real videos; stock FFmpeg and Web/mobile clients cannot decode or render AC-3 JOC, AC-4 A-JOC, or AC-4 IMS, and live transcoded streams lack HTTP Range support | Caches container probes to force `raw` direct play for true videos; passes raw spatial bitstreams to native clients (Feishin / mpv); automatically invokes backend `mpv-openJOC` for non-native clients to render 2ch/48kHz binaural audio into live fMP4 (`audio/mp4`) with `206` Range, fast tail probes, and idle process reuse; materializes short AAC transcodes (`<= 1800s`) for full seeking |
 | **Embedded Cover Priority & Video Blur-Padding** | Track lists in compilations or multi-art albums fail to prioritize each track's embedded cover; 16:9 video artwork gets cropped or stretched in square UIs | Keeps `EnableMediaFileCoverArt = true` by default so tracks with embedded art return `mf-*` while albums still prioritize folder art; extracts video frames when embedded art is absent and pads non-square video covers to 1:1 using pure-Go blurred margins |
 
 ---
@@ -74,9 +74,19 @@ flowchart TD
 
 ---
 
-## 2. Video Direct Play, Spatial Audio Rendering & Live fMP4 Streaming
+## 2. Video Direct Play, Backend `mpv` Spatial Audio Transcoding & Live fMP4 Streaming
 
-### Decision & Streaming Pipeline
+### Supported Spatial Audio Formats
+
+Stock FFmpeg strips JOC spatial object metadata from AC-3 JOC (degrading it to plain 5.1) and cannot natively decode AC-4 bitstreams. By integrating the custom [`mpv-openJOC`](https://github.com/sky8282/mpv-openJOC) build as a backend spatial audio decoding and rendering engine, this fork uniformly supports all three mainstream spatial audio formats:
+
+| Format | Full Name & Characteristics | Native Clients (Feishin / mpv) | Non-Native Clients (WebUI / Mobile) |
+| :--- | :--- | :--- | :--- |
+| **AC-3 JOC** (E-AC-3 JOC) | Dolby Digital Plus with Joint Object Coding (mainstream Dolby Atmos streaming format: 5.1 bed + JOC spatial object metadata) | Raw bitstream passthrough for local decoding, spatial rendering, and 3D visualization | Backend `mpv-openJOC` decodes spatial objects and renders 2ch/48kHz binaural live fMP4 (`m4a`) |
+| **AC-4 A-JOC** | Dolby AC-4 Advanced Joint Object Coding (next-gen Dolby spatial audio carrying channel beds and object-level spatial metadata) | Raw bitstream passthrough for local decoding, spatial rendering, and 3D visualization | Backend `mpv-openJOC` decodes spatial objects and renders 2ch/48kHz binaural live fMP4 (`m4a`) |
+| **AC-4 IMS** | Dolby AC-4 Immersive Stereo (headphone-oriented immersive stereo presentation with built-in spatialized/binauralized soundstage) | Raw bitstream passthrough for local decoding | Backend `mpv-openJOC` decodes immersive stereo and muxes 2ch/48kHz live fMP4 (`m4a`) |
+
+### Decision & Backend `mpv` Transcoding Pipeline
 
 ```mermaid
 flowchart TD
@@ -88,14 +98,14 @@ flowchart TD
     VCHK -- "No" --> ACODEC["Resolve authoritative audio codec<br/>Prefer ProbeData / live probe result"]
     HASVID -- "No, audio-only container" --> ACODEC
 
-    ACODEC --> SPCHK{"Spatial audio codec<br/>e.g. EAC-3 JOC / AC-4?"}
-    SPCHK -- "Yes" --> MPVCHK{"Spatial MPV renderer available?"}
+    ACODEC --> SPCHK{"Spatial audio codec<br/>AC-3 JOC / AC-4 A-JOC / AC-4 IMS?"}
+    SPCHK -- "Yes" --> MPVCHK{"Backend spatial mpv (mpv-openJOC) available?"}
     MPVCHK -- "No" --> RAW_SP["Force CanDirectPlay = true / format = raw<br/>Direct bitstream passthrough"]
     MPVCHK -- "Yes" --> CLIENTCHK{"Native spatial client<br/>Client / UA contains feishin or mpv?"}
     CLIENTCHK -- "Yes" --> RAW_SP
-    CLIENTCHK -- "No, e.g. WebUI / mobile" --> SP_TR["Auto-transcode to binaural 2ch · 48kHz AAC-in-fMP4<br/>Output format m4a (audio/mp4)<br/>Cache key includes Output/Engine/Mode/Dialogue/HRTF"]
+    CLIENTCHK -- "No, e.g. WebUI / mobile" --> SP_TR["Spawn backend mpv-openJOC spatial transcode<br/>Apply SpatialOutput / Engine / Mode / Dialogue / HRTF<br/>Render 2ch · 48kHz binaural PCM -> AAC-in-fMP4 (m4a)"]
 
-    SP_TR --> LIFE["Spatial Lifecycle Management<br/>activeSpatial ref-count + 2s idle grace period<br/>Cancels idle tracks and caps active jobs per user"]
+    SP_TR --> LIFE["Backend Transcode Lifecycle Management<br/>activeSpatial ref-count + 2s idle grace period<br/>Cancels idle processes on track switch · Caps per-user jobs · Caches output"]
     LIFE --> FMP4["Stream.Serve Live fMP4 Delivery<br/>HEAD returns estimated size · Range via serveLiveFMP4Range<br/>Tail probe <=256B zero-padded · MP4 free box padding"]
 
     SPCHK -- "No, standard audio" --> NORM{"Standard direct play or transcode decision"}
@@ -109,16 +119,15 @@ flowchart TD
 
 * **Video Container Probing & Direct Play (`core/stream/decider.go`, `core/stream/media_streamer.go`)**
   * Added `isVideoContainerSuffix` (`mp4`, `m4v`, `mov`, `mkv`, `webm`, `avi`, `flv`, `wmv`, `ts`, `m2ts`, `mpg`, `mpeg`, `ogv`) and `videoProbeCache` keyed by `mf.ID + UpdatedAt`.
-  * Uses `ProbeMedia` to separate true video streams from audio-only `.mp4` containers: true videos always bypass audio transcoding (`CanDirectPlay = true`, `format = "raw"`), while audio-only containers pass their probed audio codec into normal/spatial audio decision logic.
-* **Spatial Audio Routing & Binaural Rendering (`core/stream/decider.go`, `core/stream/media_streamer.go`)**
-  * When the spatial MPV renderer is unavailable, spatial codecs fall back to `raw` direct play.
-  * When available, `isNativeSpatialClient` detects `feishin` and `mpv` clients for raw bitstream passthrough, whereas non-native clients requesting `raw` are transparently routed to 2-channel 48kHz binaural AAC-in-fMP4 (`m4a`, `audio/mp4`).
-  * `computeTranscodedStream` and `computeBitrate` lock spatial-to-AAC output to 2 channels at 48kHz and apply lossless-style target bitrate selection.
-  * `streamJob.Key()` embeds `SpatialOutput`, `SpatialEngine`, `SpatialMode`, `SpatialDialogueEnhancement`, and the `SpatialHRTF` basename into the transcode cache key to avoid stale cache hits after configuration changes.
-* **Spatial Lifecycle Control & Live fMP4 Range Serving (`core/stream/media_streamer.go`)**
-  * Tracks active spatial jobs with reader reference counting and a 2-second idle grace window (`spatialIdleCancelGrace`) so brief HTTP Range reconnects reuse the running transcode; `cancelIdleOtherSpatial` cleans up idle jobs on track switches and caps concurrent active spatial jobs per user.
-  * Live non-seekable `m4a` (fMP4) streams compute deterministic total sizes (`estimatedFMP4Size`), answer `HEAD` with `Accept-Ranges: bytes`, and serve single byte ranges (`206 Partial Content`) via `serveLiveFMP4Range`: tail probes (`total - start <= 256`) return immediate zero padding to prevent EOF stalls, chunks flush immediately with `X-Accel-Buffering: no`, and short remainders are padded with valid MP4 `free` boxes (`writeMP4FreePadding`).
-  * Non-spatial, non-seekable AAC transcodes up to 30 minutes (`<= 1800s`) are materialized to temporary files (`materializeSeekableStream`) so `http.ServeContent` provides full seeking and Range support, with automatic cleanup on close.
+  * Uses `ProbeMedia` to separate true video streams from audio-only `.mp4` containers: true videos always bypass audio transcoding (`CanDirectPlay = true`, `format = "raw"`), while audio-only `.mp4`/`.m4a` containers pass their probed audio codec (e.g. `eac3`, `ac4`) into normal or spatial audio decision logic.
+* **Backend `mpv` (`mpv-openJOC`) Spatial Transcoding & Client Routing (`core/stream/decider.go`, `core/stream/media_streamer.go`, `core/ffmpeg/ffmpeg.go`)**
+  * **Dual-path routing**: When `mpv-openJOC` is unavailable on the server, all AC-3 JOC, AC-4 A-JOC, and AC-4 IMS tracks fall back to `raw` direct play. When available, `isNativeSpatialClient` detects native spatial clients (`feishin`, `mpv`) for raw bitstream passthrough, whereas WebUI and mobile clients requesting `raw` are transparently routed to the backend `mpv` transcoding pipeline.
+  * **Backend `mpv` decoding & binaural rendering**: The backend launches `mpv-openJOC` to decode AC-3 JOC, AC-4 A-JOC, and AC-4 IMS bitstreams, renders 2-channel 48kHz binaural/immersive audio according to server spatial settings, and muxes it into live streaming AAC-in-fMP4 (`m4a`, `Content-Type: audio/mp4`) for zero-plugin playback in browsers and mobile apps.
+  * **Parameter-isolated caching & bitrate policy**: `computeTranscodedStream` and `computeBitrate` lock spatial-to-AAC output to 2ch / 48kHz and apply lossless-style target bitrate caps. `streamJob.Key()` embeds `SpatialOutput`, `SpatialEngine`, `SpatialMode`, `SpatialDialogueEnhancement`, and the `SpatialHRTF` filename (or `builtin`) into the cache key so switching engines, modes, dialogue enhancement, or HRTF profiles never hits stale cached audio.
+* **Backend Process Lifecycle & Live fMP4 HTTP Range Serving (`core/stream/media_streamer.go`)**
+  * **Process reuse & leak prevention**: Mobile players frequently issue short HTTP Range requests with brief disconnects. `activeSpatial` reader ref-counting plus a 2-second idle grace window (`spatialIdleCancelGrace`) lets reconnects reuse the running `mpv` process; when the global concurrency limiter is disabled, transcodes run under a detached 5-minute timeout context instead of aborting on every HTTP disconnect. `cancelIdleOtherSpatial` promptly terminates idle jobs on track switches and caps concurrent active spatial jobs per user.
+  * **Live fMP4 Range compatibility**: Non-seekable live `m4a` (fMP4) streams expose deterministic total sizes (`estimatedFMP4Size`), answer `HEAD` with `Accept-Ranges: bytes`, and serve single byte ranges (`206 Partial Content`) via `serveLiveFMP4Range`: tail metadata probes (`total - start <= 256`) return immediate zero padding to avoid EOF stalls, chunks flush immediately with `X-Accel-Buffering: no`, and short remainders are padded with valid MP4 `free` boxes (`writeMP4FreePadding`).
+  * **Full seeking for short standard AAC**: Non-spatial, non-seekable AAC transcodes up to 30 minutes (`<= 1800s`) are materialized to temporary files (`materializeSeekableStream`) so `http.ServeContent` provides full seeking and Range support, with automatic cleanup on close.
 
 ---
 
@@ -177,9 +186,32 @@ flowchart TD
 | `server/nativeapi/queue.go` | Modified | Applies Feishin lyric conversion to playback queue responses |
 | `server/subsonic/lyrics.go` | Modified | Client-aware Subsonic lyric routing, Amcfy Music `buildAmcfyLyricsList` (2-digit ELRC + `cueLine`), and Feishin `_BREAK_` merging |
 | `model/lyrics_lrc.go` / `model/lyrics_parse.go` | Modified | Enhanced bilingual word-synced LRC parsing and helper extraction for complexity reduction |
-| `core/stream/decider.go` | Modified | Cached video container probing and direct play, spatial audio passthrough and 2ch/48kHz binaural AAC decision rules |
-| `core/stream/media_streamer.go` | Modified | Video raw streaming, spatial client routing and lifecycle/concurrency management, live fMP4 HTTP Range serving with `free` box padding, and seekable temp-file materialization for short AAC streams |
+| `core/stream/decider.go` | Modified | Cached video container probing and direct play, spatial audio passthrough and backend `mpv` 2ch/48kHz binaural AAC decision rules |
+| `core/stream/media_streamer.go` | Modified | Video raw streaming, spatial client routing and backend `mpv` lifecycle/concurrency management, live fMP4 HTTP Range serving with `free` box padding, and seekable temp-file materialization for short AAC streams |
 | `core/artwork/blur_pad.go` | Added | Pure-Go 1:1 blurred margin padding for non-square video artwork |
 | `core/artwork/resolve.go` / `artwork.go` | Modified | Video embedded/frame extraction with blur-padding, virtual MV album external-agent skip, and per-track embedded art resolution/fallback |
 | `model/mediafile.go` | Modified | Video media type, virtual MV album constant, and video/track `CoverArtID()` and album fallback logic |
-| `core/ffmpeg/ffmpeg.go`, `scanner/phase_1_folders.go`, `server/subsonic/media_retrieval.go` | Modified | Video frame/media probing, scan folder/title cleanup, and Subsonic video/artwork retrieval support |
+| `core/ffmpeg/ffmpeg.go`, `scanner/phase_1_folders.go`, `server/subsonic/media_retrieval.go` | Modified | Spatial codec detection (AC-3 JOC / AC-4 A-JOC / AC-4 IMS) and backend `mpv-openJOC` transcoding integration, video frame/media probing, scan folder/title cleanup, and Subsonic video/artwork retrieval support |
+
+## AC4-AJOC
+
+<img width="3960" height="2254" alt="AC4-AJOC" src="https://github.com/user-attachments/assets/c9d5c512-44ec-4d93-b3bd-1d8c00f9296b" />
+
+---
+
+## AC3JOC
+
+<img width="3960" height="2254" alt="AC3JOC" src="https://github.com/user-attachments/assets/a1498a98-5dfe-4b17-8aa4-33af02e80f49" />
+
+---
+
+## MV+AC3JOC
+- MV+AC3JOC-歌词
+<img width="3960" height="2254" alt="MV+AC3JOC-歌词" src="https://github.com/user-attachments/assets/6f044171-b404-4fda-a46f-6e40c17d62f6" />
+
+- MV+AC3JOC-可视化
+<img width="2500" height="1350" alt="MV+AC3JOC-可视化" src="https://github.com/user-attachments/assets/0b225e5c-3354-4eb5-9b98-80c33ca1fe4f" />
+
+
+- MV+AC3JOC-网易云评论
+<img width="3960" height="2254" alt="MV+AC3JOC-网易云评论" src="https://github.com/user-attachments/assets/01e9595e-27b2-44ea-8ff6-287e96a3f299" />
