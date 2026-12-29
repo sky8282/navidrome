@@ -11,97 +11,175 @@
 [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-v2.0-ff69b4.svg?style=flat-square)](CODE_OF_CONDUCT.md)
 [![Gurubase](https://img.shields.io/badge/Gurubase-Ask%20Navidrome%20Guru-006BFF?style=flat-square)](https://gurubase.io/g/navidrome)
 
-Navidrome is an open source web-based music collection server and streamer. It gives you freedom to listen to your
-music collection from any browser or mobile device. It's like your personal Spotify!
+English / [简体中文](./README-CN.md)
 
+# Navidrome 0.65 Custom Build Changelog (`v0.65.0-video-lyrics`)
 
-**Note**: The `master` branch may be in an unstable or even broken state during development. 
-Please use [releases](https://github.com/navidrome/navidrome/releases) instead of 
-the `master` branch in order to get a stable set of binaries.
+This fork is built on top of Navidrome 0.65. Without requiring changes to third-party clients or breaking the official WebUI and standard protocols, it enhances **cross-client bilingual word-synced lyrics**, **video direct play and real-time spatial audio (Dolby Atmos / AC-4) streaming**, and **per-track embedded cover art priority with blurred 1:1 padding for non-square video covers**.
 
-<img width="2152" height="2150" alt="QQ20261217-095826@2x" src="https://github.com/user-attachments/assets/c309470e-f08d-4a41-b8fa-efcd90edda4b" />
+## Highlights
 
-<img width="3246" height="2222" alt="QQ20261217-100009@2x" src="https://github.com/user-attachments/assets/f5b7842a-21d8-49b1-933d-57cf3da41fc4" />
+| Module | Problem Solved | Key Implementation |
+| :--- | :--- | :--- |
+| **Cross-Client Bilingual Word-Synced Lyrics** | Feishin reads `/api/song` and loses word-level timing; Amcfy Music requests `/rest/getLyricsBySongId` without `enhanced=true` and falls back to line-only lyrics | Native API middleware reconstructs 3-digit millisecond ELRC with interleaved translations for Feishin; Subsonic adds an `amcfy` branch emitting 2-digit centisecond ELRC plus `cueLine`; DS Cloud and standard OpenSubsonic v2 clients remain unaffected |
+| **Video Direct Play & Spatial Audio Streaming** | Video files risk unnecessary audio transcoding; audio-only `.mp4` containers are hard to distinguish from real videos; non-native clients cannot decode Atmos / AC-4 directly and live transcoded streams lack HTTP Range support | Caches container probes to force `raw` direct play for true videos; passes raw spatial bitstreams to native clients (Feishin / mpv) while rendering 2ch/48kHz binaural fMP4 (`audio/mp4`) with live `206` Range, fast tail probes, and idle reuse for non-native clients; materializes short AAC transcodes (`<= 1800s`) for full seeking |
+| **Embedded Cover Priority & Video Blur-Padding** | Track lists in compilations or multi-art albums fail to prioritize each track's embedded cover; 16:9 video artwork gets cropped or stretched in square UIs | Keeps `EnableMediaFileCoverArt = true` by default so tracks with embedded art return `mf-*` while albums still prioritize folder art; extracts video frames when embedded art is absent and pads non-square video covers to 1:1 using pure-Go blurred margins |
 
-<img width="3258" height="2248" alt="QQ20261217-100102@2x" src="https://github.com/user-attachments/assets/15cc9ab2-ef56-4cc8-b809-7a2e26c966b4" />
+---
 
-<img width="3258" height="2248" alt="QQ20261217-100207@2x" src="https://github.com/user-attachments/assets/4992dbad-eeaf-4b54-8223-4eb9f20544f7" />
+## 1. Cross-Client Bilingual Word-Synced Lyrics
 
-## [Check out our Live Demo!](https://www.navidrome.org/demo/)
+### Request Routing & Conversion Flow
 
-__Any feedback is welcome!__ If you find a bug, please file a [GitHub issue](https://github.com/navidrome/navidrome/issues/new/choose). 
-If you need/want a new feature or think of any way to improve Navidrome, please share it in 
-[Discussions](https://github.com/navidrome/navidrome/discussions/categories/ideas) or join the discussion in our 
-[Subreddit](https://www.reddit.com/r/navidrome/).
+```mermaid
+flowchart TD
+    A["Audio / Sidecar Lyrics<br/>LRC / ELRC / TTML"] --> B["model/lyrics_lrc.go<br/>parseLRCList"]
+    B --> B1["appendTranslationLines<br/>Extract continuation and same-timestamp translations"]
+    B1 --> B2["finalizeLRC<br/>Persist main + translation tracks"]
+    B2 --> DB[("SQLite media_file.lyrics<br/>Structured JSON + word cues")]
 
-__Want to contribute code or a [theme](https://www.navidrome.org/docs/developers/creating-themes)?__ Please discuss it with us first. We only accept pull requests for approved issues, 
-as the [Contribution Guide](CONTRIBUTING.md#agree-on-the-change-before-implementation) explains. You can also help with 
-[translations](https://www.navidrome.org/docs/developers/translations/) and 
-[documentation](https://github.com/navidrome/website), or join the chat in our 
-[Discord server](https://discord.gg/xh7j7yF). 
+    DB --> NAPI["Native API<br/>GET /api/song · /api/song/id · /api/queue"]
+    DB --> SAPI["Subsonic API<br/>GET /rest/getLyricsBySongId"]
 
-## Installation
+    NAPI --> MW{"feishinClientMiddleware<br/>User-Agent contains feishin?"}
+    MW -- "Yes" --> NF["formatNativeLyricsForFeishin<br/>Rebuild ELRC (mm:ss.mmm)<br/>Interleave same-timestamp translation into main"]
+    NF --> C1["Feishin Desktop<br/>Bilingual word-synced lyrics"]
+    MW -- "No" --> RAW["Unmodified native JSON"]
+    RAW --> C0["Navidrome WebUI / Other Native Clients"]
 
-See instructions on the [project's website](https://www.navidrome.org/docs/installation/)
+    SAPI --> ROUTE{"buildLyricsListForClient<br/>Route by enhanced flag and client"}
+    ROUTE -- "enhanced=true or test client" --> SV2["buildLyricsList<br/>Standard OpenSubsonic v2 tracks + cueLine"]
+    ROUTE -- "client == feishin" --> SF["buildFeishinLyricsList<br/>ELRC (mm:ss.mmm) + _BREAK_ merge"]
+    ROUTE -- "client contains amcfy" --> SA["buildAmcfyLyricsList<br/>ELRC (mm:ss.xx) + cueLine + interleaved lines"]
+    ROUTE -- "Other v1 clients" --> SV1["buildBilingualV1LyricsList<br/>Plain-text same-timestamp interleaved lines"]
 
-## Cloud Hosting
+    SF --> C1B["Feishin Sidecar Lyrics Fallback"]
+    SA --> C2["Amcfy Music<br/>Bilingual word-synced lyrics"]
+    SV1 --> C3["DS Cloud / Standard Subsonic v1 Clients"]
+    SV2 --> C4["Standard OpenSubsonic v2 Clients"]
+```
 
-Several cloud hosting providers partner with us to offer [officially supported, cloud-hosted solutions](https://www.navidrome.org/docs/installation/managed). If you sign up with any of these providers, a share of the revenue funds the development of Navidrome at no additional cost for you.
+### Key Changes
 
-<a href="https://www.pikapods.com/pods?run=navidrome"><img src="resources/hosting/pikapods.svg" alt="Run on PikaPods" width="200" height="40"></a>
-<br>
-<a href="https://zenith.hosting/host/navidrome?ref=navidrome"><img src="resources/hosting/zenith.svg" alt="Deploy with Zenith" width="200" height="40"></a>
-<br>
-<a href="https://store.elfhosted.com/product/navidrome/"><img src="resources/hosting/elfhosted.svg" alt="Deploy on ElfHosted" width="200" height="40"></a>
+* **Bilingual ELRC Parsing Refactor (`model/lyrics_lrc.go`, `model/lyrics_parse.go`)**
+  * Supports both untimed continuation-line translations and same-timestamp bilingual lines, storing translations as separate `translation` tracks while preserving per-word `cue` timings.
+  * Extracted `appendTranslationLines` and `finalizeLRC` from `parseLRCList` to keep cyclomatic complexity clean and maintainable.
+* **Feishin Native API Adapter (`server/nativeapi/songs.go`, `native_api.go`, `queue.go`)**
+  * Mounts `feishinClientMiddleware` on protected routes, wraps `/song` with `newSongRepository(api.ds)`, and applies the same transformation in `getQueue` so restored playback queues receive properly formatted lyrics.
+  * Only when `User-Agent` matches `feishin`, reconstructs `<mm:ss.mmm>` word tags back into `line[].value` and interleaves the preferred (Chinese-first) translation track; plain lyrics without cues or translations short-circuit with zero overhead.
+* **Subsonic Client Routing (`server/subsonic/lyrics.go`)**
+  * When `enhanced=true` is omitted, `buildLyricsListForClient` dispatches to `buildFeishinLyricsList`, `buildAmcfyLyricsList`, or `buildBilingualV1LyricsList`.
+  * Added `buildAmcfyLyricsList`, `formatELRCTimestamp2`, and `formatLineAsELRCWith` to emit both 2-digit `<mm:ss.xx>` ELRC inline tags and OpenSubsonic v2 `cueLine` arrays with same-timestamp interleaved translations for Amcfy Music.
+  * Updated `buildFeishinLyricsList` to merge consecutive same-timestamp lines with `_BREAK_` for sidecar lyric compatibility.
 
+---
 
+## 2. Video Direct Play, Spatial Audio Rendering & Live fMP4 Streaming
 
+### Decision & Streaming Pipeline
 
+```mermaid
+flowchart TD
+    REQ["Stream Request<br/>decider.MakeDecision / mediaStreamer.NewStream"] --> VCHK{"MediaType == video or<br/>video container suffix (mp4/mov/mkv etc.)?"}
+    VCHK -- "Yes" --> PROBE["ProbeMedia cached in videoProbeCache<br/>Distinguish true video from audio-only containers"]
+    PROBE --> HASVID{"VideoCodec present?"}
+    HASVID -- "Yes, true video" --> RAW_V["Force CanDirectPlay = true / format = raw<br/>os.Open direct serving with full Seek and 206 Range"]
 
+    VCHK -- "No" --> ACODEC["Resolve authoritative audio codec<br/>Prefer ProbeData / live probe result"]
+    HASVID -- "No, audio-only container" --> ACODEC
 
-## Features
- 
- - Handles very **large music collections**
- - Streams virtually **any audio format** available
- - Reads and uses all your beautifully curated **metadata**
- - Great support for **compilations** (Various Artists albums) and **box sets** (multi-disc albums)
- - **Multi-user**, each user has their own play counts, playlists, favourites, etc...
- - Very **low resource usage**
- - **Multi-platform**, runs on macOS, Linux and Windows. **Docker** images are also provided
- - Ready to use binaries for all major platforms, including **Raspberry Pi**
- - Automatically **monitors your library** for changes, importing new files and reloading new metadata 
- - Supports **lyrics** from sidecar .ttml, .yaml/.yml Lyricsfile, .elrc, .lrc, .srt, .txt files and embedded TTML, Enhanced LRC, LRC, SRT, and plain-text tags (via `lyricspriority`)
- - **Themeable**, modern and responsive **Web interface** based on [Material UI](https://material-ui.com)
- - **Compatible** with all Subsonic/Madsonic/Airsonic [clients](https://www.navidrome.org/docs/overview/#apps)
- - **Transcoding** on the fly. Can be set per user/player. **Opus encoding is supported**
- - Translated to **various languages**
+    ACODEC --> SPCHK{"Spatial audio codec<br/>e.g. EAC-3 JOC / AC-4?"}
+    SPCHK -- "Yes" --> MPVCHK{"Spatial MPV renderer available?"}
+    MPVCHK -- "No" --> RAW_SP["Force CanDirectPlay = true / format = raw<br/>Direct bitstream passthrough"]
+    MPVCHK -- "Yes" --> CLIENTCHK{"Native spatial client<br/>Client / UA contains feishin or mpv?"}
+    CLIENTCHK -- "Yes" --> RAW_SP
+    CLIENTCHK -- "No, e.g. WebUI / mobile" --> SP_TR["Auto-transcode to binaural 2ch · 48kHz AAC-in-fMP4<br/>Output format m4a (audio/mp4)<br/>Cache key includes Output/Engine/Mode/Dialogue/HRTF"]
 
-## Translations
+    SP_TR --> LIFE["Spatial Lifecycle Management<br/>activeSpatial ref-count + 2s idle grace period<br/>Cancels idle tracks and caps active jobs per user"]
+    LIFE --> FMP4["Stream.Serve Live fMP4 Delivery<br/>HEAD returns estimated size · Range via serveLiveFMP4Range<br/>Tail probe <=256B zero-padded · MP4 free box padding"]
 
-Navidrome uses [POEditor](https://poeditor.com/) for translations, and we are always looking 
-for [more contributors](https://www.navidrome.org/docs/developers/translations/)
+    SPCHK -- "No, standard audio" --> NORM{"Standard direct play or transcode decision"}
+    NORM -- "raw direct play" --> RAW_A["os.Open direct passthrough"]
+    NORM -- "transcode" --> MAT{"Non-spatial AAC with<br/>duration <= 1800s and non-seekable?"}
+    MAT -- "Yes" --> TMP["materializeSeekableStream<br/>Buffer to temp file for full http.ServeContent seeking"]
+    MAT -- "No" --> PIPE["Standard chunked streaming with Flush"]
+```
 
-<a href="https://poeditor.com/"> 
-<img height="32" src="https://github.com/user-attachments/assets/c19b1d2b-01e1-4682-a007-12356c42147c">
-</a>
+### Key Changes
 
-## Documentation
-All documentation can be found in the project's website: https://www.navidrome.org/docs. 
-Here are some useful direct links:
+* **Video Container Probing & Direct Play (`core/stream/decider.go`, `core/stream/media_streamer.go`)**
+  * Added `isVideoContainerSuffix` (`mp4`, `m4v`, `mov`, `mkv`, `webm`, `avi`, `flv`, `wmv`, `ts`, `m2ts`, `mpg`, `mpeg`, `ogv`) and `videoProbeCache` keyed by `mf.ID + UpdatedAt`.
+  * Uses `ProbeMedia` to separate true video streams from audio-only `.mp4` containers: true videos always bypass audio transcoding (`CanDirectPlay = true`, `format = "raw"`), while audio-only containers pass their probed audio codec into normal/spatial audio decision logic.
+* **Spatial Audio Routing & Binaural Rendering (`core/stream/decider.go`, `core/stream/media_streamer.go`)**
+  * When the spatial MPV renderer is unavailable, spatial codecs fall back to `raw` direct play.
+  * When available, `isNativeSpatialClient` detects `feishin` and `mpv` clients for raw bitstream passthrough, whereas non-native clients requesting `raw` are transparently routed to 2-channel 48kHz binaural AAC-in-fMP4 (`m4a`, `audio/mp4`).
+  * `computeTranscodedStream` and `computeBitrate` lock spatial-to-AAC output to 2 channels at 48kHz and apply lossless-style target bitrate selection.
+  * `streamJob.Key()` embeds `SpatialOutput`, `SpatialEngine`, `SpatialMode`, `SpatialDialogueEnhancement`, and the `SpatialHRTF` basename into the transcode cache key to avoid stale cache hits after configuration changes.
+* **Spatial Lifecycle Control & Live fMP4 Range Serving (`core/stream/media_streamer.go`)**
+  * Tracks active spatial jobs with reader reference counting and a 2-second idle grace window (`spatialIdleCancelGrace`) so brief HTTP Range reconnects reuse the running transcode; `cancelIdleOtherSpatial` cleans up idle jobs on track switches and caps concurrent active spatial jobs per user.
+  * Live non-seekable `m4a` (fMP4) streams compute deterministic total sizes (`estimatedFMP4Size`), answer `HEAD` with `Accept-Ranges: bytes`, and serve single byte ranges (`206 Partial Content`) via `serveLiveFMP4Range`: tail probes (`total - start <= 256`) return immediate zero padding to prevent EOF stalls, chunks flush immediately with `X-Accel-Buffering: no`, and short remainders are padded with valid MP4 `free` boxes (`writeMP4FreePadding`).
+  * Non-spatial, non-seekable AAC transcodes up to 30 minutes (`<= 1800s`) are materialized to temporary files (`materializeSeekableStream`) so `http.ServeContent` provides full seeking and Range support, with automatic cleanup on close.
 
-- [Overview](https://www.navidrome.org/docs/overview/)
-- [Installation](https://www.navidrome.org/docs/installation/)
-  - [Docker](https://www.navidrome.org/docs/installation/docker/)
-  - [Binaries](https://www.navidrome.org/docs/installation/pre-built-binaries/)
-  - [Build from source](https://www.navidrome.org/docs/installation/build-from-source/)
-- [Development](https://www.navidrome.org/docs/developers/)
-- [Subsonic API Compatibility](https://www.navidrome.org/docs/developers/subsonic-api/)
+---
 
-## Screenshots
+## 3. Embedded Cover Priority & Video Blur-Padding
 
-<p align="left">
-    <img height="550" src="https://raw.githubusercontent.com/navidrome/navidrome/master/.github/screenshots/ss-mobile-login.png">
-    <img height="550" src="https://raw.githubusercontent.com/navidrome/navidrome/master/.github/screenshots/ss-mobile-player.png">
-    <img height="550" src="https://raw.githubusercontent.com/navidrome/navidrome/master/.github/screenshots/ss-mobile-album-view.png">
-    <img width="550" src="https://raw.githubusercontent.com/navidrome/navidrome/master/.github/screenshots/ss-desktop-player.png">
-</p>
+### Artwork Resolution & Padding Flow
+
+```mermaid
+flowchart TD
+    REQ["Cover Art Request<br/>Subsonic / Native / Jellyfin API"] --> PARSE["parseArtworkID<br/>Identify entity kind"]
+
+    PARSE -- "Album al-*" --> ALB["resolveAlbum<br/>Walk CoverArtPriority"]
+    ALB --> ALB_DIR{"Folder image<br/>cover.* / folder.* / front.*"}
+    ALB_DIR -- "Hit" --> RET_ALB["Serve folder album art"]
+    ALB_DIR -- "Miss" --> ALB_EMB{"embedded<br/>First track or fallback video path"}
+    ALB_EMB -- "Hit" --> RET_ALB
+    ALB_EMB -- "Miss" --> ALB_EXT{"external agents<br/>Skipped for *MV视频* virtual album"}
+    ALB_EXT --> RET_ALB
+
+    PARSE -- "Track / Video mf-*" --> MF_CHK{"mf.IsVideo() is true<br/>or HasCoverArt and EnableMediaFileCoverArt=true?"}
+    MF_CHK -- "No" --> FALLBACK["Fallback DiscCoverArtID -> AlbumCoverArtID"]
+    FALLBACK --> ALB
+
+    MF_CHK -- "Yes" --> CACHE{"Valid Hash in item_artwork?"}
+    CACHE -- "Hit" --> RET_MF["Serve cached artwork"]
+    CACHE -- "Miss / Stale" --> EXTRACT["provisionalEmbedded / resolveMediaFile<br/>Live extract and enqueue worker"]
+
+    EXTRACT --> ISVID{"Is video file<br/>model.IsVideoFile?"}
+    ISVID -- "Audio" --> AUD_EXT["fromTag -> fromFFmpegTag<br/>Extract track's own embedded cover"]
+    AUD_EXT --> RET_AUD["Serve embedded track art<br/>Fallback to disc/album on failure"]
+
+    ISVID -- "Video" --> VID_EXT["fromFFmpegTag -> fromFFmpegVideoFrame<br/>Prefer embedded art, fallback to video frame"]
+    VID_EXT --> PAD{"padNonSquareWithBlur<br/>Aspect delta within 2%?"}
+    PAD -- "Yes, already square" --> RET_VID["Pass through original bytes untouched"]
+    PAD -- "No, e.g. 16:9 frame" --> BLUR["Downsample 180x180 -> 3-pass Box Blur (r=5)<br/>-> Bilinear upscale background -> Center original<br/>-> Encode 1:1 JPEG (Quality 92)"]
+    BLUR --> RET_VID
+```
+
+### Key Changes
+
+* **Per-Track Embedded Cover Art Priority (`model/mediafile.go`, `core/artwork/artwork.go`, `resolve.go`, `conf/configuration.go`)**
+  * Keeps `EnableMediaFileCoverArt = true` by default without relying on the `Compilation` tag: any track with embedded artwork (`HasCoverArt == true`) resolves via `mf-*` to show its own embedded cover in track lists while falling back cleanly to disc/album art if unavailable; albums (`al-*`) continue prioritizing folder `cover.*` images.
+  * Video items (`mf.IsVideo()`) bypass the `EnableMediaFileCoverArt` gate so video covers always resolve per item, and `MediaFiles.ToAlbum()` falls back `EmbedArtPath` to a video file when no audio track carries embedded art.
+* **Pure-Go Blurred 1:1 Padding for Video Covers (`core/artwork/blur_pad.go`, `core/artwork/resolve.go`)**
+  * Video artwork tries `fromFFmpegTag` first and falls back to `fromFFmpegVideoFrame`, then runs `padNonSquareWithBlur`: images already square within 2% pass through without re-encoding, while non-square covers are centered uncropped on a 1:1 canvas filled with a 3-pass box-blurred background.
+  * `resolveAlbum` skips external artwork agents for the virtual MV album `*MV视频*` (`model.MVVirtualAlbumName`).
+
+---
+
+## 4. Modified & Added Files
+
+| File Path | Change | Description |
+| :--- | :--- | :--- |
+| `server/nativeapi/songs.go` | Added | `feishinClientMiddleware`, `songRepository`, and Feishin ELRC lyric reconstruction with interleaved translations |
+| `server/nativeapi/native_api.go` | Modified | Registers Feishin middleware and custom `/song` repository |
+| `server/nativeapi/queue.go` | Modified | Applies Feishin lyric conversion to playback queue responses |
+| `server/subsonic/lyrics.go` | Modified | Client-aware Subsonic lyric routing, Amcfy Music `buildAmcfyLyricsList` (2-digit ELRC + `cueLine`), and Feishin `_BREAK_` merging |
+| `model/lyrics_lrc.go` / `model/lyrics_parse.go` | Modified | Enhanced bilingual word-synced LRC parsing and helper extraction for complexity reduction |
+| `core/stream/decider.go` | Modified | Cached video container probing and direct play, spatial audio passthrough and 2ch/48kHz binaural AAC decision rules |
+| `core/stream/media_streamer.go` | Modified | Video raw streaming, spatial client routing and lifecycle/concurrency management, live fMP4 HTTP Range serving with `free` box padding, and seekable temp-file materialization for short AAC streams |
+| `core/artwork/blur_pad.go` | Added | Pure-Go 1:1 blurred margin padding for non-square video artwork |
+| `core/artwork/resolve.go` / `artwork.go` | Modified | Video embedded/frame extraction with blur-padding, virtual MV album external-agent skip, and per-track embedded art resolution/fallback |
+| `model/mediafile.go` | Modified | Video media type, virtual MV album constant, and video/track `CoverArtID()` and album fallback logic |
+| `core/ffmpeg/ffmpeg.go`, `scanner/phase_1_folders.go`, `server/subsonic/media_retrieval.go` | Modified | Video frame/media probing, scan folder/title cleanup, and Subsonic video/artwork retrieval support |
