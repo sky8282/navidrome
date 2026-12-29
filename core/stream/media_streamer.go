@@ -66,14 +66,54 @@ func (c *spatialReaderCloser) Close() error {
 	return err
 }
 
+type videoProbeResult struct {
+	hasVideo   bool
+	audioCodec string
+}
+
 type mediaStreamer struct {
-	ds            model.DataStore
-	transcoder    ffmpeg.FFmpeg
-	cache         cache.FileCache
-	limiter       TranscodeLimiter
-	spatialMu     sync.Mutex
-	spatialSeq    uint64
-	activeSpatial map[string]*spatialTranscodeState
+	ds              model.DataStore
+	transcoder      ffmpeg.FFmpeg
+	cache           cache.FileCache
+	limiter         TranscodeLimiter
+	spatialMu       sync.Mutex
+	spatialSeq      uint64
+	activeSpatial   map[string]*spatialTranscodeState
+	videoProbeCache sync.Map
+}
+
+func isVideoContainerSuffix(suffix string) bool {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(suffix), ".")) {
+	case "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "wmv", "ts", "m2ts", "mpg", "mpeg", "ogv":
+		return true
+	}
+	return false
+}
+
+func (ms *mediaStreamer) probeVideoContainer(ctx context.Context, mf *model.MediaFile, filePath string) (bool, string) {
+	if mf.MediaType != model.MediaTypeVideo && !isVideoContainerSuffix(mf.Suffix) {
+		return false, ""
+	}
+	cacheKey := mf.ID + "|" + mf.UpdatedAt.Format(time.RFC3339Nano)
+	if v, ok := ms.videoProbeCache.Load(cacheKey); ok {
+		res := v.(videoProbeResult)
+		return res.hasVideo, res.audioCodec
+	}
+	if !ms.transcoder.IsProbeAvailable() {
+		return mf.MediaType == model.MediaTypeVideo, ""
+	}
+	probed, err := ms.transcoder.ProbeMedia(ctx, filePath)
+	if err != nil || probed == nil {
+		return mf.MediaType == model.MediaTypeVideo, ""
+	}
+	res := videoProbeResult{
+		hasVideo: probed.VideoCodec != "",
+	}
+	if !res.hasVideo && probed.Codec != "" {
+		res.audioCodec = normalizeProbeCodec(probed.Codec)
+	}
+	ms.videoProbeCache.Store(cacheKey, res)
+	return res.hasVideo, res.audioCodec
 }
 
 func (ms *mediaStreamer) acquireSpatialReader(user, key string) {
@@ -253,7 +293,7 @@ func isNativeSpatialClient(ctx context.Context) bool {
 
 func (j *streamJob) Key() string {
 	base := fmt.Sprintf("%s.%s.%d.%d.%d.%d.%s.%d", j.mf.ID, j.mf.UpdatedAt.Format(time.RFC3339Nano), j.bitRate, j.sampleRate, j.bitDepth, j.channels, j.format, j.offset)
-	if isSpatialToAAC(j.sourceCodec, j.format) {
+	if ffmpeg.IsSpatialMPVAvailable() && isSpatialToAAC(j.sourceCodec, j.format) {
 		cfg := conf.Server().Transcoding
 		hrtfName := "builtin"
 		if cfg.SpatialHRTF != "" {
@@ -284,27 +324,45 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 	s := &Stream{ctx: ctx, mf: mf, format: format, bitRate: bitRate, offset: req.Offset}
 	filePath := mf.AbsolutePath()
 
-	nativeSpatial := isNativeSpatialClient(ctx)
-	sourceCodec := mf.AudioCodec()
-	if probe, _ := parseProbeData(mf.ProbeData); probe != nil && probe.Codec != "" {
-		sourceCodec = normalizeProbeCodec(probe.Codec)
-	} else if isSpatialMPVActive() && mf.ProbeData == "" && isSpatialContainerSuffix(mf.Suffix) && ms.transcoder.IsProbeAvailable() &&
-		(strings.EqualFold(format, "aac") || (format == "raw" && !nativeSpatial)) {
-		if probed, err := ms.transcoder.ProbeAudioStream(ctx, filePath); err == nil && probed != nil {
-			if data, mErr := json.Marshal(probed); mErr == nil {
-				mf.ProbeData = string(data)
-				_ = ms.ds.MediaFile().UpdateProbeData(ctx, mf.ID, mf.ProbeData)
-			}
-			if probed.Codec != "" {
-				sourceCodec = normalizeProbeCodec(probed.Codec)
-			}
-		}
+	hasVideo, probedVideoAudioCodec := ms.probeVideoContainer(ctx, mf, filePath)
+	if hasVideo {
+		format = "raw"
+		bitRate = 0
+		s.format = format
+		s.bitRate = 0
 	}
 
-	if format == "raw" && !nativeSpatial && isSpatialToAAC(sourceCodec, "aac") {
-		format = "aac"
-		s.format = format
-		bitRate = req.BitRate
+	spatialMPVReady := isSpatialMPVActive() && ffmpeg.IsSpatialMPVAvailable()
+	nativeSpatial := isNativeSpatialClient(ctx)
+	sourceCodec := mf.AudioCodec()
+	if !hasVideo {
+		if probedVideoAudioCodec != "" {
+			sourceCodec = probedVideoAudioCodec
+		} else if probe, _ := parseProbeData(mf.ProbeData); probe != nil && probe.Codec != "" {
+			sourceCodec = normalizeProbeCodec(probe.Codec)
+		} else if mf.ProbeData == "" && isSpatialContainerSuffix(mf.Suffix) && ms.transcoder.IsProbeAvailable() &&
+			(format != "raw" || (!nativeSpatial && spatialMPVReady)) {
+			if probed, err := ms.transcoder.ProbeAudioStream(ctx, filePath); err == nil && probed != nil {
+				if data, mErr := json.Marshal(probed); mErr == nil {
+					mf.ProbeData = string(data)
+					_ = ms.ds.MediaFile().UpdateProbeData(ctx, mf.ID, mf.ProbeData)
+				}
+				if probed.Codec != "" {
+					sourceCodec = normalizeProbeCodec(probed.Codec)
+				}
+			}
+		}
+
+		if !spatialMPVReady && ffmpeg.IsSpatialCodec(sourceCodec) {
+			format = "raw"
+			bitRate = 0
+			s.format = format
+			s.bitRate = 0
+		} else if format == "raw" && !nativeSpatial && spatialMPVReady && isSpatialToAAC(sourceCodec, "aac") {
+			format = "aac"
+			s.format = format
+			bitRate = req.BitRate
+		}
 	}
 
 	if format == "raw" {
@@ -325,7 +383,8 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 
 	channels := req.Channels
 	sampleRate := req.SampleRate
-	if isSpatialToAAC(sourceCodec, format) {
+	isSpatial := spatialMPVReady && isSpatialToAAC(sourceCodec, format)
+	if isSpatial {
 		if bitRate <= 0 {
 			bitRate = lookupDefaultBitrate(ctx, ms.ds, format)
 			if bitRate <= 0 {
@@ -340,8 +399,6 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 			sampleRate = 48000
 		}
 	}
-
-	isSpatial := isSpatialToAAC(sourceCodec, format)
 	job := &streamJob{
 		ms:          ms,
 		mf:          mf,
@@ -902,7 +959,7 @@ func NewTranscodingCache() TranscodingCache {
 			var spatialID uint64
 			spatialUser := userName(ctx)
 			spatialKey := job.Key()
-			isSpatial := isSpatialToAAC(job.sourceCodec, job.format)
+			isSpatial := ffmpeg.IsSpatialMPVAvailable() && isSpatialToAAC(job.sourceCodec, job.format)
 			if job.ms.limiter.Enabled() || (conf.Server().Transcoding.EnableCancellation && !isSpatial) {
 				transcodingCtx = ctx
 			} else {

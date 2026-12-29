@@ -342,6 +342,14 @@ func (e *ffmpeg) ProbeMedia(ctx context.Context, filePath string) (*MediaProbeRe
 	return result, nil
 }
 
+func isImageCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "mjpeg", "png", "bmp", "webp", "gif", "tiff":
+		return true
+	}
+	return false
+}
+
 func parseMediaProbeOutput(data []byte) (*MediaProbeResult, error) {
 	var output probeOutput
 	if err := json.Unmarshal(data, &output); err != nil {
@@ -373,7 +381,7 @@ func parseMediaProbeOutput(data []byte) (*MediaProbeResult, error) {
 		}
 		switch s.CodecType {
 		case "video":
-			if s.Disposition.AttachedPic == 1 {
+			if s.Disposition.AttachedPic == 1 || isImageCodec(s.CodecName) {
 				res.HasPicture = true
 			} else if res.VideoCodec == "" {
 				res.VideoCodec = s.CodecName
@@ -842,18 +850,29 @@ func isAC4Codec(codec string) bool {
 	return false
 }
 
-func shouldUseSpatialMPV(opts TranscodeOptions) bool {
-	if !conf.Server().Transcoding.SpatialEnabled || !strings.EqualFold(opts.Format, "aac") || !isSpatialCodec(opts.SourceCodec) {
+func IsSpatialCodec(codec string) bool {
+	return isSpatialCodec(codec)
+}
+
+func IsSpatialMPVAvailable() bool {
+	if !conf.Server().Transcoding.SpatialEnabled || strings.TrimSpace(conf.Server().MPVPath) == "" {
 		return false
 	}
 	_, err := mpvCmd()
 	return err == nil
 }
 
+func shouldUseSpatialMPV(opts TranscodeOptions) bool {
+	if !strings.EqualFold(opts.Format, "aac") || !isSpatialCodec(opts.SourceCodec) {
+		return false
+	}
+	return IsSpatialMPVAvailable()
+}
+
 func mpvCmd() (string, error) {
 	mpvOnce.Do(func() {
-		if conf.Server().MPVPath != "" {
-			mpvPath, mpvErr = exec.LookPath(conf.Server().MPVPath)
+		if p := strings.TrimSpace(conf.Server().MPVPath); p != "" {
+			mpvPath, mpvErr = exec.LookPath(p)
 		} else {
 			mpvErr = errors.New("MPVPath is not configured")
 		}

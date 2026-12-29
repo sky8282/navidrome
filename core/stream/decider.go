@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/consts"
@@ -33,9 +35,47 @@ func NewTranscodeDecider(ds model.DataStore, ff ffmpeg.FFmpeg) TranscodeDecider 
 	}
 }
 
+type deciderMediaProbe struct {
+	hasVideo bool
+	audio    *ffmpeg.AudioProbeResult
+}
+
 type deciderService struct {
-	ds model.DataStore
-	ff ffmpeg.FFmpeg
+	ds              model.DataStore
+	ff              ffmpeg.FFmpeg
+	videoProbeCache sync.Map
+}
+
+func (s *deciderService) probeMediaForDecision(ctx context.Context, mf *model.MediaFile) (bool, *ffmpeg.AudioProbeResult) {
+	if !mf.IsVideo() && !isVideoContainerSuffix(mf.Suffix) {
+		return false, nil
+	}
+	cacheKey := mf.ID + "|" + mf.UpdatedAt.Format(time.RFC3339Nano)
+	if v, ok := s.videoProbeCache.Load(cacheKey); ok {
+		res := v.(deciderMediaProbe)
+		return res.hasVideo, res.audio
+	}
+	if !s.ff.IsProbeAvailable() {
+		return mf.IsVideo(), nil
+	}
+	probed, err := s.ff.ProbeMedia(ctx, mf.AbsolutePath())
+	if err != nil || probed == nil {
+		return mf.IsVideo(), nil
+	}
+	res := deciderMediaProbe{
+		hasVideo: probed.VideoCodec != "",
+	}
+	if !res.hasVideo && probed.Codec != "" {
+		res.audio = &ffmpeg.AudioProbeResult{
+			Codec:      probed.Codec,
+			BitRate:    probed.BitRate,
+			SampleRate: probed.SampleRate,
+			BitDepth:   probed.BitDepth,
+			Channels:   probed.Channels,
+		}
+	}
+	s.videoProbeCache.Store(cacheKey, res)
+	return res.hasVideo, res.audio
 }
 
 func (s *deciderService) MakeDecision(ctx context.Context, mf *model.MediaFile, clientInfo *ClientInfo, opts TranscodeOptions) (*TranscodeDecision, error) {
@@ -43,14 +83,17 @@ func (s *deciderService) MakeDecision(ctx context.Context, mf *model.MediaFile, 
 		MediaID:         mf.ID,
 		SourceUpdatedAt: mf.UpdatedAt,
 	}
-	if mf.IsVideo() {
+	hasVideo, videoAudioProbe := s.probeMediaForDecision(ctx, mf)
+	if hasVideo {
 		decision.SourceStream = buildSourceStream(mf, nil)
 		decision.CanDirectPlay = true
 		return decision, nil
 	}
 
 	var probe *ffmpeg.AudioProbeResult
-	if !opts.SkipProbe {
+	if videoAudioProbe != nil {
+		probe = videoAudioProbe
+	} else if !opts.SkipProbe {
 		if !s.ff.IsProbeAvailable() {
 			log.Debug(ctx, "ffprobe not available, using tag metadata for transcode decision", "mediaID", mf.ID)
 		} else {
@@ -62,9 +105,12 @@ func (s *deciderService) MakeDecision(ctx context.Context, mf *model.MediaFile, 
 		}
 	}
 
-	// Build source stream details (uses probe data if available)
 	decision.SourceStream = buildSourceStream(mf, probe)
 	src := &decision.SourceStream
+	if !ffmpeg.IsSpatialMPVAvailable() && ffmpeg.IsSpatialCodec(src.Codec) {
+		decision.CanDirectPlay = true
+		return decision, nil
+	}
 
 	log.Trace(ctx, "Making transcode decision", "mediaID", mf.ID, "container", src.Container,
 		"codec", src.Codec, "bitrate", src.Bitrate, "channels", src.Channels,
@@ -373,7 +419,7 @@ func resolveTargetFormat(profile *Profile) (responseContainer, targetFormat stri
 }
 
 func isSpatialMPVActive() bool {
-	return conf.Server().Transcoding.SpatialEnabled && conf.Server().MPVPath != ""
+	return ffmpeg.IsSpatialMPVAvailable()
 }
 
 func isSpatialToAAC(srcCodec, targetFormat string) bool {
