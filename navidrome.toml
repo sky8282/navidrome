@@ -22,6 +22,8 @@ Transcoding.SpatialMode = "mid"
 Transcoding.SpatialHRTF = "hrtf/HRIR_SONICOM_48000.sofa"
 Transcoding.SpatialDialogueEnhancement = 0
 Transcoding.SpatialWorkers = 2        # 渲染的 mpv 进程数
+Transcoding.SpatialMPVArgs = "--ad-joc-gain-db=6,--ad-ac4-gain-db=6"
+
 
 CONFIGFILE = "./navidrome.toml"       # 配置文件
 DATAFOLDER = "./data"                 # 缓存

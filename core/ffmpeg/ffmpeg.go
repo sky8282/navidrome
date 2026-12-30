@@ -1066,7 +1066,35 @@ func buildSpatialMPVSegmentArgs(opts TranscodeOptions, mPath, pcmOutPath string,
 		}
 	}
 
+	args = appendCustomSpatialMPVArgs(args, opts.SourceCodec, cfg.SpatialMPVArgs)
 	args = append(args, "--", opts.FilePath)
+	return args
+}
+
+func ParseSpatialMPVArgs(raw string) []string {
+	var res []string
+	for part := range strings.SplitSeq(raw, ",") {
+		arg := strings.TrimSpace(part)
+		if arg == "" || arg == "--" {
+			continue
+		}
+		res = append(res, arg)
+	}
+	return res
+}
+
+func appendCustomSpatialMPVArgs(args []string, sourceCodec string, raw string) []string {
+	ac4 := isAC4Codec(sourceCodec)
+	for _, arg := range ParseSpatialMPVArgs(raw) {
+		lower := strings.ToLower(arg)
+		if ac4 && strings.HasPrefix(lower, "--ad-joc-") {
+			continue
+		}
+		if !ac4 && strings.HasPrefix(lower, "--ad-ac4-") {
+			continue
+		}
+		args = append(args, arg)
+	}
 	return args
 }
 

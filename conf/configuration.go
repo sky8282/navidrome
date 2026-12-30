@@ -195,6 +195,7 @@ type transcodingOptions struct {
 	SpatialHRTF                string
 	SpatialDialogueEnhancement int
 	SpatialWorkers             int
+	SpatialMPVArgs             string
 }
 
 type subsonicOptions struct {
@@ -1194,6 +1195,7 @@ func setViperDefaults() {
 	viper.SetDefault("transcoding.spatialhrtf", "")
 	viper.SetDefault("transcoding.spatialdialogueenhancement", 0)
 	viper.SetDefault("transcoding.spatialworkers", 2)
+	viper.SetDefault("transcoding.spatialmpvargs", "")
 	viper.SetDefault("agents", "deezer,listenbrainz")
 	viper.SetDefault("lastfm.enabled", true)
 	viper.SetDefault("lastfm.language", consts.DefaultInfoLanguage)

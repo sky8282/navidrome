@@ -2,6 +2,7 @@ package stream
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -291,6 +292,15 @@ func isNativeSpatialClient(ctx context.Context) bool {
 	return false
 }
 
+func spatialMPVArgsHash(raw string) string {
+	cleaned := ffmpeg.ParseSpatialMPVArgs(raw)
+	if len(cleaned) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.Join(cleaned, "\x00")))
+	return fmt.Sprintf("%x", sum[:6])
+}
+
 func (j *streamJob) Key() string {
 	base := fmt.Sprintf("%s.%s.%d.%d.%d.%d.%s.%d", j.mf.ID, j.mf.UpdatedAt.Format(time.RFC3339Nano), j.bitRate, j.sampleRate, j.bitDepth, j.channels, j.format, j.offset)
 	if ffmpeg.IsSpatialMPVAvailable() && isSpatialToAAC(j.sourceCodec, j.format) {
@@ -299,7 +309,11 @@ func (j *streamJob) Key() string {
 		if cfg.SpatialHRTF != "" {
 			hrtfName = filepath.Base(cfg.SpatialHRTF)
 		}
-		return fmt.Sprintf("%s.spatial.fmp4m4a.%s.%s.%s.%d.%s", base, cfg.SpatialOutput, cfg.SpatialEngine, cfg.SpatialMode, cfg.SpatialDialogueEnhancement, hrtfName)
+		key := fmt.Sprintf("%s.spatial.fmp4m4a.%s.%s.%s.%d.%s", base, cfg.SpatialOutput, cfg.SpatialEngine, cfg.SpatialMode, cfg.SpatialDialogueEnhancement, hrtfName)
+		if argsHash := spatialMPVArgsHash(cfg.SpatialMPVArgs); argsHash != "" {
+			key += ".args." + argsHash
+		}
+		return key
 	}
 	return base
 }
