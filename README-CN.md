@@ -22,7 +22,7 @@
 | 模块 | 解决的问题 | 关键实现 |
 | :--- | :--- | :--- |
 | **跨端双语逐字歌词** | Feishin 读取原生 `/api/song` 缺少逐字时间标签；箭头音乐（Amcfy Music）请求 `/rest/getLyricsBySongId` 不带 `enhanced=true` 退化为逐行 | 原生 API 针对 Feishin 拦截还原 3 位毫秒 ELRC 并交错翻译轨；Subsonic 新增 `amcfy` 分支输出 2 位厘秒 ELRC 与 `cueLine`；保留 DS Cloud 与标准 OpenSubsonic v2 行为 |
-| **视频直出与空间音频后台 `mpv` 转码** | 视频文件易被误判转码；纯音频 `.mp4` 容器与真视频难以区分；常规 FFmpeg 与 Web/移动端客户端无法完整解码渲染 AC-3 JOC、AC-4 A-JOC、AC-4 IMS 且实时转码流缺乏 HTTP Range 支持 | 缓存容器探测结果，真视频强制 `raw` 直出；原生客户端（Feishin / mpv）直出空间音频原始码流；非原生客户端由后台 `mpv-openJOC` 实时解码并双耳渲染为 2ch/48kHz 音频，封装为实时 fMP4（`audio/mp4`）输出，支持 `206` Range、尾部探针秒回与进程复用；30 分钟内普通 AAC 转码落盘支持完整 Seek |
+| **视频直出与空间音频后台 `mpv` 转码** | 视频文件易被误判转码；纯音频 `.mp4` 容器与真视频难以区分；常规 FFmpeg 与 Web/移动端客户端无法完整解码渲染 AC-3 JOC、AC-4 A-JOC、AC-4 IMS，且未缓存时拖动进度条需从 `00:00` 从头等待渲染 | 缓存容器探测结果，真视频强制 `raw` 直出；原生客户端（Feishin / mpv）直出空间音频原始码流；非原生客户端由后台 `mpv-openJOC` 实时解码并双耳渲染为 2ch/48kHz 定长步长 `sidx` fMP4（`audio/mp4`），支持按需 `--hr-seek=yes` 进度条起渲与分片位图原位稀疏落盘缓存（撞已缓存分片自动停机、全曲凑齐直接 `http.ServeContent` 读盘）、`206` Range、尾部探针秒回与进程复用；30 分钟内普通 AAC 转码落盘支持完整 Seek |
 | **内嵌封面优先与视频方图填充** | 合集或单曲列表未能优先展示曲目自身内嵌封面；16:9 等非方图视频封面在方图 UI 中被裁切或拉伸 | 默认开启 `EnableMediaFileCoverArt = true` 使所有带内嵌封面的曲目优先返回自身 `mf-*` 封面，专辑仍优先目录图；视频封面缺失时回退抽取视频帧，并通过纯 Go 高斯模糊算法填充为 1:1 方图 |
 
 ---
@@ -105,8 +105,8 @@ flowchart TD
     CLIENTCHK -- "是" --> RAW_SP
     CLIENTCHK -- "否，如 WebUI / 移动端" --> SP_TR["后台启动 mpv-openJOC 实时解码与渲染<br/>按 SpatialOutput / Engine / Mode / Dialogue / HRTF<br/>输出 2ch · 48kHz 双耳 PCM -> AAC-in-fMP4 (m4a)"]
 
-    SP_TR --> LIFE["后台转码任务生命周期管理<br/>activeSpatial 引用计数 + 2s 空闲宽限期<br/>切歌自动回收空闲进程 · 限制单用户并发 · 写入转码缓存"]
-    LIFE --> FMP4["Stream.Serve 实时 fMP4 分发<br/>HEAD 返回预估长度 · Range 走 serveLiveFMP4Range<br/>尾部 <=256B 探针零填充秒回 · 尾部补 MP4 free Box"]
+    SP_TR --> LIFE["定长 fMP4 分片原位缓存与生产者调度<br/>稀疏 .m4a + .meta 位图 · 按需 --hr-seek=yes + 0.256s 预热<br/>重写 moof mfhd/tfdt · 撞已缓存分片自动停机 · 2s 空闲宽限 · LRU 驱逐"]
+    LIFE --> FMP4["Stream.Serve fMP4 分发<br/>已封盘完整缓存 -> http.ServeContent 直接读盘<br/>部分缓存 -> serveSpatialSegRange / Full · 尾部 <=256B 零填充 · free Box 补齐"]
 
     SPCHK -- "否，常规音频" --> NORM{"常规直出或转码决策"}
     NORM -- "raw 直出" --> RAW_A["os.Open 直接透传"]
@@ -123,11 +123,12 @@ flowchart TD
 * **后台 `mpv`（`mpv-openJOC`）空间音频转码与客户端分流（`core/stream/decider.go`、`core/stream/media_streamer.go`、`core/ffmpeg/ffmpeg.go`）**
   * **双路径智能分流**：当服务端未配置或未检测到 `mpv-openJOC` 时，所有 AC-3 JOC、AC-4 A-JOC、AC-4 IMS 曲目自动回退 `raw` 直出；当 `mpv-openJOC` 可用时，通过 `isNativeSpatialClient` 识别具备原生空间音频解码能力的客户端（`feishin`、`mpv`）直接透传原始码流，而 WebUI、手机端等非原生客户端即便请求 `raw`，也会在服务端透明切换至后台 `mpv` 空间转码管线。
   * **后台 `mpv` 解码渲染管线**：由后台 `mpv-openJOC` 负责读取源文件并解码 AC-3 JOC、AC-4 A-JOC 与 AC-4 IMS 码流，结合服务端配置的渲染参数实时渲染为 2 声道 48kHz 双耳/沉浸式音频，再编码封装为流式 AAC-in-fMP4（`m4a`，`Content-Type: audio/mp4`），让浏览器与移动端播放器无需插件即可直接获得空间听感。
-  * **渲染参数隔离与码率策略**：`computeTranscodedStream` 与 `computeBitrate` 将空间音频转码固定为 2ch / 48kHz 并按无损源规则应用目标码率上限；`streamJob.Key()` 将 `SpatialOutput`、`SpatialEngine`、`SpatialMode`、`SpatialDialogueEnhancement` 与 `SpatialHRTF`（自定义 HRTF 文件名或 `builtin`）全部编入转码缓存键，修改渲染模式、引擎、对白增强或更换 HRTF 文件后自动隔离缓存，避免命中旧转码结果。
-* **后台转码生命周期控制与实时 fMP4 HTTP Range 支持（`core/stream/media_streamer.go`）**
-  * **进程复用与防误杀**：针对移动端播放器播放期间频繁分段发起 HTTP Range 导致短时断连的特性，引入 `activeSpatial` 引用计数与 2 秒空闲宽限期（`spatialIdleCancelGrace`），短时重连直接复用正在运行的后台 `mpv` 进程；非并发限流模式下后台转码采用独立 5 分钟超时上下文，避免单次 HTTP 断连立刻中止转码；切歌时由 `cancelIdleOtherSpatial` 立即回收他曲空闲任务并限制单用户活跃空间转码并发数，防止后台残留进程堆积。
-  * **实时 fMP4 HTTP Range 兼容**：非 Seekable 的实时 `m4a`（fMP4）流支持 `HEAD` 返回确定性预估长度（`estimatedFMP4Size`）和 `206 Partial Content` 单段 Range 请求（`serveLiveFMP4Range`）：对客户端探测文件尾 256 字节内元数据的请求立即返回零填充避免等待 EOF 卡死，正文中每块实时 `Flush()` 并设置 `X-Accel-Buffering: no` 禁用反代缓冲，结尾不足预估长度时自动补齐合法 MP4 `free` Box（`writeMP4FreePadding`）。
-  * **普通短时 AAC 完整 Seek**：对时长 30 分钟以内（`<= 1800s`）的普通非空间音频 AAC 转码流，通过 `materializeSeekableStream` 落盘为临时文件交由 `http.ServeContent` 提供完整 Seek 与 Range 支持，关闭时自动清理。
+  * **渲染参数隔离与码率策略**：`computeTranscodedStream` 与 `computeBitrate` 将空间音频转码固定为 2ch / 48kHz 并按无损源规则应用目标码率上限；`streamJob.Key()` 将 `SpatialOutput`、`SpatialEngine`、`SpatialMode`、`SpatialDialogueEnhancement`、`SpatialHRTF`（自定义 HRTF 文件名或 `builtin`）与 `SpatialMPVArgs` 哈希全部编入转码缓存键，修改渲染模式、引擎、对白增强、HRTF 文件或自定义 `mpv` 参数后自动隔离缓存，避免命中旧转码结果。
+* **定长 fMP4 进度条按需起渲、分片原位落盘缓存与生命周期控制（`core/stream/spatial_cache.go`、`core/stream/media_streamer.go`、`core/ffmpeg/ffmpeg.go`）**
+  * **进度条按需起渲（告别从 `00:00` 重算）**：48kHz 空间音频 fMP4 采用固定头部长度（`ftyp + moov + sidx`）与定长分片步长（每 `moof+mdat+free` 分片固定 `49152` 采样 / `1.024s`）。未缓存时拖拉进度条可直接按字节偏移反算目标分片序号，拉起 `mpv --hr-seek=yes` 并附带 `0.256s` 预热丢弃（`skipBytesWriter`）消除拖拽落点爆音，同时通过 `newFMP4SeekPatcher` / `patchFMP4Moof` 重写每个 `moof` 的 `mfhd.sequence_number` 与 `tfdt.baseMediaDecodeTime`，与 `sidx` 时间轴严丝合缝对齐。
+  * **分片位图原位稀疏落盘缓存**：`spatialSegCache` 在 `<CacheFolder>/transcoding/spatial` 下维护本地稀疏 `.m4a` 文件与 `.meta` 分片位图（重启服务可继续命中，按 `TranscodingCacheSize` 自动执行 LRU 磁盘驱逐）。无论顺播还是拖拽补洞，每产出一个分片即按偏移原位落盘；后续拖入已缓存区间直接微秒级读盘、零 `mpv` 唤醒；拖入空白区间补渲时，撞到已落盘分片即自动停机绝不重复算；全部分片凑齐后自动封盘，后续请求直接交由 `http.ServeContent` 零开销读盘。
+  * **进程复用与防误杀**：保留多 reader 引用计数与 2 秒空闲宽限期（`spatialIdleCancelGrace`），短时 Range 重连直接复用运行中的后台 `mpv` 生产者且已落盘分片永不作废；切歌时通过 `cancelIdleOtherSpatial` 与 `spatialSegCache.cancelOthers` 及时回收他曲空闲任务并限制单用户活跃空间转码并发数，防止后台残留进程堆积。
+  * **实时 fMP4 HTTP Range 回退与普通短时 AAC 完整 Seek**：针对非 48kHz、非零起始偏移或 Windows 场景，继续由 `serveLiveFMP4Range` 提供确定性预估长度（`estimatedFMP4Size`）、`HEAD` `Accept-Ranges: bytes`、文件尾 256 字节探针零填充秒回、`X-Accel-Buffering: no` 实时 `Flush()` 与 MP4 `free` Box 补齐（`writeMP4FreePadding`）；30 分钟以内（`<= 1800s`）的普通非空间音频 AAC 转码流通过 `materializeSeekableStream` 落盘临时文件交由 `http.ServeContent` 提供完整 Seek，关闭时自动清理。
 
 ---
 
@@ -187,11 +188,12 @@ flowchart TD
 | `server/subsonic/lyrics.go` | 修改 | Subsonic 歌词客户端分流，新增箭头音乐 `buildAmcfyLyricsList` 与 2 位小数 ELRC 输出，优化 Feishin `_BREAK_` 合并 |
 | `model/lyrics_lrc.go` / `model/lyrics_parse.go` | 修改 | 增强双语逐字 LRC 解析并拆分辅助函数降低复杂度 |
 | `core/stream/decider.go` | 修改 | 视频容器探测缓存与直出决策、空间音频客户端直出与后台 `mpv` 双耳转码（2ch/48kHz）码率策略 |
-| `core/stream/media_streamer.go` | 修改 | 视频直出、空间音频客户端分流与后台 `mpv` 转码生命周期/并发控制、实时 fMP4 HTTP Range 与 `free` Box 填充、短时 AAC 落盘支持 Seek |
+| `core/stream/spatial_cache.go` | 新增 | 定长步长 fMP4 原位稀疏 `.m4a` + `.meta` 分片位图缓存、按需补洞 `mpv` 生产者调度（撞已缓存分片自动停机）、2 秒空闲回收与 LRU 磁盘驱逐 |
+| `core/stream/media_streamer.go` | 修改 | 视频直出、空间音频客户端分流、接入 `spatialSegCache`（`serveSpatialSegRange` / `serveSpatialSegFull` 与完整缓存 `http.ServeContent` 直出）、实时 fMP4 HTTP Range 回退与 `free` Box 填充、短时 AAC 落盘支持 Seek |
 | `core/artwork/blur_pad.go` | 新增 | 纯 Go 非方图视频封面高斯模糊 1:1 方图填充 |
 | `core/artwork/resolve.go` / `artwork.go` | 修改 | 视频内嵌图/视频帧回退与模糊填充、虚拟 MV 专辑跳过外部刮削、单曲内嵌封面解析与回退 |
 | `model/mediafile.go` | 修改 | 视频媒体类型、虚拟专辑名定义及视频/单曲封面 ID 解析与专辑回退 |
-| `core/ffmpeg/ffmpeg.go`、`scanner/phase_1_folders.go`、`server/subsonic/media_retrieval.go` | 修改 | 空间音频编码识别（AC-3 JOC / AC-4 A-JOC / AC-4 IMS）与后台 `mpv-openJOC` 转码管线接入、视频帧与媒体探测、扫描目录/标题清理及 Subsonic 视频流检索支持 |
+| `core/ffmpeg/ffmpeg.go`、`scanner/phase_1_folders.go`、`server/subsonic/media_retrieval.go` | 修改 | 空间音频编码识别（AC-3 JOC / AC-4 A-JOC / AC-4 IMS）、后台 `mpv-openJOC` 转码与定长 `sidx` fMP4 封装、`--hr-seek=yes` + `0.256s` 预热起渲及 `moof` `mfhd`/`tfdt` 时间轴重写、视频帧与媒体探测、扫描目录/标题清理及 Subsonic 视频流检索支持 |
 
 ## AC4-AJOC
 
