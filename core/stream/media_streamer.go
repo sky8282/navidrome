@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/navidrome/navidrome/conf"
@@ -43,7 +44,14 @@ func NewMediaStreamer(ds model.DataStore, t ffmpeg.FFmpeg, cache TranscodingCach
 	}
 }
 
-const spatialIdleCancelGrace = 2 * time.Second
+const (
+	spatialIdleCancelGrace   = 2 * time.Second
+	spatialDirectSeekMinSegs = 6
+	spatialSeekMaxSkipAhead  = 4
+	spatialSeekIdleGrace     = 10 * time.Second
+)
+
+var errSpatialCacheMiss = errors.New("spatial transcoding cache miss")
 
 type spatialTranscodeState struct {
 	user      string
@@ -51,8 +59,32 @@ type spatialTranscodeState struct {
 	id        uint64
 	createdAt time.Time
 	cancel    context.CancelFunc
+	produced  *atomic.Int64
 	readers   int
 	idleTimer *time.Timer
+}
+
+type spatialSeekSession struct {
+	user       string
+	key        string
+	id         uint64
+	reader     io.ReadCloser
+	nextOffset int64
+	inUse      bool
+	idleTimer  *time.Timer
+}
+
+type countingReadCloser struct {
+	io.ReadCloser
+	counter *atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	if n > 0 {
+		c.counter.Add(int64(n))
+	}
+	return n, err
 }
 
 type spatialReaderCloser struct {
@@ -80,6 +112,7 @@ type mediaStreamer struct {
 	spatialMu       sync.Mutex
 	spatialSeq      uint64
 	activeSpatial   map[string]*spatialTranscodeState
+	seekSessions    map[string]*spatialSeekSession
 	videoProbeCache sync.Map
 }
 
@@ -180,6 +213,7 @@ func (ms *mediaStreamer) cancelIdleOtherSpatial(user, currentKey string) {
 		return
 	}
 	var toCancel []context.CancelFunc
+	var toClose []io.ReadCloser
 	var activeOthers []*spatialTranscodeState
 	ms.spatialMu.Lock()
 	for k, st := range ms.activeSpatial {
@@ -219,19 +253,242 @@ func (ms *mediaStreamer) cancelIdleOtherSpatial(user, currentKey string) {
 		}
 		delete(ms.activeSpatial, old.key)
 	}
+	for k, sess := range ms.seekSessions {
+		if k == currentKey {
+			continue
+		}
+		if !sess.inUse || sess.user == user {
+			if sess.idleTimer != nil {
+				sess.idleTimer.Stop()
+				sess.idleTimer = nil
+			}
+			if sess.reader != nil {
+				toClose = append(toClose, sess.reader)
+			}
+			delete(ms.seekSessions, k)
+		}
+	}
 	ms.spatialMu.Unlock()
 	for _, cancel := range toCancel {
 		cancel()
 	}
+	for _, rc := range toClose {
+		_ = rc.Close()
+	}
 }
 
-func (ms *mediaStreamer) registerSpatial(user, key string, cancel context.CancelFunc) uint64 {
+func (ms *mediaStreamer) cancelSpatialNowIfIdle(key string) {
+	var cancel context.CancelFunc
+	ms.spatialMu.Lock()
+	if st, ok := ms.activeSpatial[key]; ok && st.readers == 0 && st.cancel != nil {
+		if st.idleTimer != nil {
+			st.idleTimer.Stop()
+			st.idleTimer = nil
+		}
+		cancel = st.cancel
+		delete(ms.activeSpatial, key)
+	}
+	ms.spatialMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (ms *mediaStreamer) spatialProducedBytes(key string) (int64, bool) {
+	ms.spatialMu.Lock()
+	defer ms.spatialMu.Unlock()
+	if st, ok := ms.activeSpatial[key]; ok && st.cancel != nil && st.produced != nil {
+		return st.produced.Load(), true
+	}
+	return 0, false
+}
+
+func (ms *mediaStreamer) hasMatchingSeekSession(key string, start, stride int64) bool {
+	ms.spatialMu.Lock()
+	defer ms.spatialMu.Unlock()
+	sess := ms.seekSessions[key]
+	return sess != nil && !sess.inUse && start >= sess.nextOffset && start-sess.nextOffset <= stride*spatialSeekMaxSkipAhead
+}
+
+func (ms *mediaStreamer) cancelSeekSession(key string) {
+	var reader io.ReadCloser
+	ms.spatialMu.Lock()
+	if sess, ok := ms.seekSessions[key]; ok {
+		if sess.idleTimer != nil {
+			sess.idleTimer.Stop()
+			sess.idleTimer = nil
+		}
+		reader = sess.reader
+		delete(ms.seekSessions, key)
+	}
+	ms.spatialMu.Unlock()
+	if reader != nil {
+		_ = reader.Close()
+	}
+}
+
+func (ms *mediaStreamer) acquireSeekSession(ctx context.Context, user, key string, job *streamJob, start, headerSize, stride int64) (*spatialSeekSession, int64, error) {
+	var toClose []io.ReadCloser
+	ms.spatialMu.Lock()
+	if sess, ok := ms.seekSessions[key]; ok {
+		if !sess.inUse && start >= sess.nextOffset && start-sess.nextOffset <= stride*spatialSeekMaxSkipAhead {
+			if sess.idleTimer != nil {
+				sess.idleTimer.Stop()
+				sess.idleTimer = nil
+			}
+			sess.inUse = true
+			skip := start - sess.nextOffset
+			ms.spatialMu.Unlock()
+			return sess, skip, nil
+		}
+		if sess.idleTimer != nil {
+			sess.idleTimer.Stop()
+			sess.idleTimer = nil
+		}
+		if sess.reader != nil {
+			toClose = append(toClose, sess.reader)
+		}
+		delete(ms.seekSessions, key)
+	}
+	for k, sess := range ms.seekSessions {
+		if k != key && (!sess.inUse || (user != "" && sess.user == user)) {
+			if sess.idleTimer != nil {
+				sess.idleTimer.Stop()
+				sess.idleTimer = nil
+			}
+			if sess.reader != nil {
+				toClose = append(toClose, sess.reader)
+			}
+			delete(ms.seekSessions, k)
+		}
+	}
+	ms.spatialMu.Unlock()
+	for _, rc := range toClose {
+		_ = rc.Close()
+	}
+
+	command := LookupTranscodeCommand(ctx, ms.ds, job.format)
+	release, err := ms.limiter.Acquire(ctx, limiterKey(ctx))
+	if err != nil {
+		return nil, 0, err
+	}
+	transcodingCtx, cancel := context.WithTimeout(request.AddValues(context.Background(), ctx), 5*time.Minute)
+
+	rel := start - headerSize
+	segIdx := rel / stride
+	intraOffset := rel % stride
+	startSec := float64(max(job.offset, 0)) + float64(segIdx)*49152.0/48000.0
+
+	out, err := ms.transcoder.Transcode(transcodingCtx, ffmpeg.TranscodeOptions{
+		Command:          command,
+		Format:           job.format,
+		FilePath:         job.filePath,
+		SourceCodec:      job.sourceCodec,
+		BitRate:          job.bitRate,
+		SampleRate:       job.sampleRate,
+		BitDepth:         job.bitDepth,
+		Channels:         job.channels,
+		Offset:           job.offset,
+		Duration:         job.mf.Duration,
+		SpatialStartSec:  startSec,
+		SpatialSkipHead:  true,
+		SpatialSeqOffset: uint32(segIdx),
+	})
+	if err != nil {
+		cancel()
+		release()
+		return nil, 0, err
+	}
+
+	wrapped := &releasingReadCloser{
+		ReadCloser: out,
+		release: func() {
+			cancel()
+			release()
+		},
+	}
+
+	var replaced io.ReadCloser
+	ms.spatialMu.Lock()
+	if ms.seekSessions == nil {
+		ms.seekSessions = make(map[string]*spatialSeekSession)
+	}
+	if prev, ok := ms.seekSessions[key]; ok {
+		if prev.idleTimer != nil {
+			prev.idleTimer.Stop()
+			prev.idleTimer = nil
+		}
+		replaced = prev.reader
+	}
+	ms.spatialSeq++
+	sess := &spatialSeekSession{
+		user:       user,
+		key:        key,
+		id:         ms.spatialSeq,
+		reader:     wrapped,
+		nextOffset: headerSize + segIdx*stride,
+		inUse:      true,
+	}
+	ms.seekSessions[key] = sess
+	ms.spatialMu.Unlock()
+	if replaced != nil {
+		_ = replaced.Close()
+	}
+	return sess, intraOffset, nil
+}
+
+func (ms *mediaStreamer) parkSeekSession(sess *spatialSeekSession) {
+	ms.spatialMu.Lock()
+	if cur, ok := ms.seekSessions[sess.key]; ok && cur == sess {
+		sess.inUse = false
+		id := sess.id
+		if sess.idleTimer != nil {
+			sess.idleTimer.Stop()
+		}
+		sess.idleTimer = time.AfterFunc(spatialSeekIdleGrace, func() {
+			ms.expireSeekSession(sess.key, id)
+		})
+		ms.spatialMu.Unlock()
+		return
+	}
+	ms.spatialMu.Unlock()
+	_ = sess.reader.Close()
+}
+
+func (ms *mediaStreamer) expireSeekSession(key string, id uint64) {
+	var reader io.ReadCloser
+	ms.spatialMu.Lock()
+	if cur, ok := ms.seekSessions[key]; ok && cur.id == id && !cur.inUse {
+		reader = cur.reader
+		delete(ms.seekSessions, key)
+	}
+	ms.spatialMu.Unlock()
+	if reader != nil {
+		_ = reader.Close()
+	}
+}
+
+func (ms *mediaStreamer) closeSeekSession(sess *spatialSeekSession) {
+	ms.spatialMu.Lock()
+	if cur, ok := ms.seekSessions[sess.key]; ok && cur == sess {
+		if cur.idleTimer != nil {
+			cur.idleTimer.Stop()
+			cur.idleTimer = nil
+		}
+		delete(ms.seekSessions, sess.key)
+	}
+	ms.spatialMu.Unlock()
+	_ = sess.reader.Close()
+}
+
+func (ms *mediaStreamer) registerSpatial(user, key string, cancel context.CancelFunc) (uint64, *atomic.Int64) {
 	ms.spatialMu.Lock()
 	if ms.activeSpatial == nil {
 		ms.activeSpatial = make(map[string]*spatialTranscodeState)
 	}
 	ms.spatialSeq++
 	id := ms.spatialSeq
+	produced := &atomic.Int64{}
 	st, ok := ms.activeSpatial[key]
 	if !ok {
 		st = &spatialTranscodeState{user: user, key: key, createdAt: time.Now()}
@@ -240,12 +497,13 @@ func (ms *mediaStreamer) registerSpatial(user, key string, cancel context.Cancel
 	st.user = user
 	st.id = id
 	st.cancel = cancel
+	st.produced = produced
 	if st.idleTimer != nil {
 		st.idleTimer.Stop()
 		st.idleTimer = nil
 	}
 	ms.spatialMu.Unlock()
-	return id
+	return id, produced
 }
 
 func (ms *mediaStreamer) unregisterSpatial(key string, id uint64) {
@@ -259,6 +517,7 @@ func (ms *mediaStreamer) unregisterSpatial(key string, id uint64) {
 			st.idleTimer = nil
 		}
 		st.cancel = nil
+		st.produced = nil
 		st.id = 0
 		if st.readers == 0 {
 			delete(ms.activeSpatial, key)
@@ -268,16 +527,17 @@ func (ms *mediaStreamer) unregisterSpatial(key string, id uint64) {
 }
 
 type streamJob struct {
-	ms          *mediaStreamer
-	mf          *model.MediaFile
-	filePath    string
-	sourceCodec string
-	format      string
-	bitRate     int
-	sampleRate  int
-	bitDepth    int
-	channels    int
-	offset      int
+	ms             *mediaStreamer
+	mf             *model.MediaFile
+	filePath       string
+	sourceCodec    string
+	format         string
+	bitRate        int
+	sampleRate     int
+	bitDepth       int
+	channels       int
+	offset         int
+	probeCacheOnly bool
 }
 
 func isNativeSpatialClient(ctx context.Context) bool {
@@ -429,49 +689,65 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 	jobKey := job.Key()
 	ms.cancelIdleOtherSpatial(spatialUser, jobKey)
 	if isSpatial {
+		probeJob := *job
+		probeJob.probeCacheOnly = true
 		ms.acquireSpatialReader(spatialUser, jobKey)
-	}
-	r, err := ms.cache.Get(ctx, job)
-	if err != nil {
-		if isSpatial {
+		r, err := ms.cache.Get(ctx, &probeJob)
+		if err != nil {
 			ms.releaseSpatialReader(jobKey)
-		}
-		if !errors.Is(err, ErrTooManyTranscodes) {
-			log.Error(ctx, "Error accessing transcoding cache", "id", mf.ID, err)
-		}
-		return nil, err
-	}
-	cached = r.Cached
-
-	if r.Seeker == nil && !isSpatial && shouldMaterializeSeekable(format, mf.Duration) {
-		seekable, mErr := materializeSeekableStream(r, format)
-		if mErr != nil {
-			_ = r.Close()
-			log.Error(ctx, "Error materializing seekable transcoded stream", "id", mf.ID, mErr)
-			return nil, mErr
-		}
-		_ = r.Close()
-		s.ReadCloser = seekable
-		s.Seeker = seekable
-	} else {
-		if isSpatial && r.Seeker == nil {
-			s.ReadCloser = &spatialReaderCloser{
-				ReadCloser: r,
-				onClose: func() {
-					ms.releaseSpatialReader(jobKey)
-				},
+			if !errors.Is(err, errSpatialCacheMiss) {
+				if !errors.Is(err, ErrTooManyTranscodes) {
+					log.Error(ctx, "Error accessing transcoding cache", "id", mf.ID, err)
+				}
+				return nil, err
 			}
+			s.spatialJob = job
+			s.spatialUser = spatialUser
+			s.spatialKey = jobKey
+			s.format = "m4a"
 		} else {
-			if isSpatial {
+			cached = r.Cached
+			if r.Seeker == nil {
+				s.ReadCloser = &spatialReaderCloser{
+					ReadCloser: r,
+					onClose: func() {
+						ms.releaseSpatialReader(jobKey)
+					},
+				}
+				s.spatialJob = job
+				s.spatialUser = spatialUser
+				s.spatialKey = jobKey
+			} else {
 				ms.releaseSpatialReader(jobKey)
+				s.ReadCloser = r
 			}
-			s.ReadCloser = r
+			s.Seeker = r.Seeker
+			s.format = "m4a"
 		}
-		s.Seeker = r.Seeker
-	}
+	} else {
+		r, err := ms.cache.Get(ctx, job)
+		if err != nil {
+			if !errors.Is(err, ErrTooManyTranscodes) {
+				log.Error(ctx, "Error accessing transcoding cache", "id", mf.ID, err)
+			}
+			return nil, err
+		}
+		cached = r.Cached
 
-	if isSpatial {
-		s.format = "m4a"
+		if r.Seeker == nil && shouldMaterializeSeekable(format, mf.Duration) {
+			seekable, mErr := materializeSeekableStream(r, format)
+			if mErr != nil {
+				_ = r.Close()
+				log.Error(ctx, "Error materializing seekable transcoded stream", "id", mf.ID, mErr)
+				return nil, mErr
+			}
+			_ = r.Close()
+			s.ReadCloser = seekable
+			s.Seeker = seekable
+		} else {
+			s.ReadCloser = r
+			s.Seeker = r.Seeker
+		}
 	}
 
 	log.Debug(ctx, "Streaming TRANSCODED file", "id", mf.ID, "path", filePath,
@@ -522,13 +798,70 @@ func materializeSeekableStream(src io.Reader, format string) (*tempFileStream, e
 }
 
 type Stream struct {
-	ctx     context.Context //nolint:containedctx // stream outlives the call that built it; Read has no ctx
-	mf      *model.MediaFile
-	bitRate int
-	format  string
-	offset  int
+	ctx         context.Context
+	mf          *model.MediaFile
+	bitRate     int
+	format      string
+	offset      int
+	spatialJob  *streamJob
+	spatialUser string
+	spatialKey  string
 	io.ReadCloser
 	io.Seeker
+}
+
+func (s *Stream) Read(p []byte) (int, error) {
+	if s.ReadCloser == nil {
+		if err := s.ensureSpatialCacheReader(s.ctx); err != nil {
+			return 0, err
+		}
+	}
+	return s.ReadCloser.Read(p)
+}
+
+func (s *Stream) Close() error {
+	if s.ReadCloser == nil {
+		return nil
+	}
+	rc := s.ReadCloser
+	s.ReadCloser = nil
+	return rc.Close()
+}
+
+func (s *Stream) ensureSpatialCacheReader(ctx context.Context) error {
+	if s.ReadCloser != nil {
+		return nil
+	}
+	if s.spatialJob == nil {
+		return io.EOF
+	}
+	ms := s.spatialJob.ms
+	ms.cancelSeekSession(s.spatialKey)
+	ms.acquireSpatialReader(s.spatialUser, s.spatialKey)
+	r, err := ms.cache.Get(ctx, s.spatialJob)
+	if errors.Is(err, errSpatialCacheMiss) {
+		r, err = ms.cache.Get(ctx, s.spatialJob)
+	}
+	if err != nil {
+		ms.releaseSpatialReader(s.spatialKey)
+		if !errors.Is(err, ErrTooManyTranscodes) {
+			log.Error(ctx, "Error accessing transcoding cache", "id", s.mf.ID, err)
+		}
+		return err
+	}
+	if r.Seeker == nil {
+		s.ReadCloser = &spatialReaderCloser{
+			ReadCloser: r,
+			onClose: func() {
+				ms.releaseSpatialReader(s.spatialKey)
+			},
+		}
+	} else {
+		ms.releaseSpatialReader(s.spatialKey)
+		s.ReadCloser = r
+		s.Seeker = r.Seeker
+	}
+	return nil
 }
 
 func (s *Stream) Seekable() bool    { return s.Seeker != nil }
@@ -545,17 +878,15 @@ func (s *Stream) ContentType() string {
 func (s *Stream) Name() string       { return s.mf.Title + "." + s.format }
 func (s *Stream) ModTime() time.Time { return s.mf.UpdatedAt }
 
-// EstimatedContentLength returns the expected size of the transcoded output, from the part of the track
-// after the requested offset. It returns 0 when the track has no duration left to estimate from.
 func (s *Stream) EstimatedContentLength() int64 {
 	remaining := max(float64(s.mf.Duration)-float64(max(s.offset, 0)), 0)
 	return int64(remaining * float64(s.bitRate) * 1000 / 8)
 }
 
-func (s *Stream) estimatedFMP4Size() int64 {
+func (s *Stream) fmp4Layout() (int64, int64, int64, int64, bool) {
 	remaining := float64(s.mf.Duration - float32(max(s.offset, 0)))
 	if remaining <= 0 || s.bitRate <= 0 {
-		return 0
+		return 0, 0, 0, 0, false
 	}
 	stride := int64(math.Ceil(float64(s.bitRate)*128.0*1.20)) + 1024
 	if stride < 8192 {
@@ -568,7 +899,168 @@ func (s *Stream) estimatedFMP4Size() int64 {
 		segCount = math.MaxUint16
 	}
 	sidxSize := 40 + 12*segCount
-	return 2048 + sidxSize + segCount*stride
+	headerSize := 2048 + sidxSize
+	total := headerSize + segCount*stride
+	return headerSize, stride, segCount, total, true
+}
+
+func (s *Stream) estimatedFMP4Size() int64 {
+	_, _, _, total, ok := s.fmp4Layout()
+	if !ok {
+		return 0
+	}
+	return total
+}
+
+func (s *Stream) shouldDirectSeek(start, headerSize, stride int64) bool {
+	if s.spatialJob == nil || s.spatialJob.sampleRate != 48000 || start < headerSize || stride <= 0 {
+		return false
+	}
+	ms := s.spatialJob.ms
+	if ms.hasMatchingSeekSession(s.spatialKey, start, stride) {
+		return true
+	}
+	segIdx := (start - headerSize) / stride
+	if segIdx < spatialDirectSeekMinSegs {
+		return false
+	}
+	if produced, active := ms.spatialProducedBytes(s.spatialKey); active && start <= produced+stride*spatialDirectSeekMinSegs {
+		return false
+	}
+	return true
+}
+
+func (s *Stream) serveDirectSeekFMP4Range(ctx context.Context, w http.ResponseWriter, r *http.Request, start, end, total, headerSize, stride int64) (int64, error) {
+	want := end - start + 1
+	id := s.mf.ID
+	rc := http.NewResponseController(w)
+	startedAt := time.Now()
+	ms := s.spatialJob.ms
+
+	sess, skipBytes, err := ms.acquireSeekSession(ctx, s.spatialUser, s.spatialKey, s.spatialJob, start, headerSize, stride)
+	if err != nil {
+		log.Error(ctx, "Error starting direct seek spatial stream", "id", id, "start", start, err)
+		return 0, fmt.Errorf("starting direct seek stream: %w", err)
+	}
+	parked := false
+	defer func() {
+		if !parked {
+			ms.closeSeekSession(sess)
+		}
+	}()
+
+	if skipBytes > 0 {
+		skipped, sErr := io.CopyN(io.Discard, sess.reader, skipBytes)
+		sess.nextOffset += skipped
+		if sErr != nil && sErr != io.EOF {
+			log.Error(ctx, "Error skipping direct seek stream to range start", "id", id, "start", start, sErr)
+			return 0, fmt.Errorf("skipping direct seek stream: %w", sErr)
+		}
+		if skipped < skipBytes {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Type", s.ContentType())
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+			w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
+			w.Header().Set("Cache-Control", "no-cache, no-transform")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusPartialContent)
+			n, pErr := io.CopyN(w, zeroReader{}, want)
+			_ = rc.Flush()
+			if pErr != nil {
+				panic(http.ErrAbortHandler)
+			}
+			return n, nil
+		}
+	}
+
+	buf := make([]byte, 32*1024)
+	firstLen := int(min(int64(len(buf)), want))
+	nr, rErr := sess.reader.Read(buf[:firstLen])
+	sess.nextOffset += int64(nr)
+	if nr == 0 {
+		if rErr != nil && rErr != io.EOF {
+			log.Error(ctx, "Error reading direct seek spatial stream", "id", id, rErr)
+			return 0, fmt.Errorf("sending direct seek stream: %w", rErr)
+		}
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", s.ContentType())
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusPartialContent)
+		pad, padErr := writeMP4FreePadding(w, want)
+		_ = rc.Flush()
+		if padErr != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return pad, nil
+	}
+
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Type", s.ContentType())
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+	w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusPartialContent)
+
+	var c int64
+	nw, wErr := w.Write(buf[:nr])
+	if nw > 0 {
+		c += int64(nw)
+		_ = rc.Flush()
+		log.Debug(ctx, "Direct seek fMP4 first chunk flushed", "id", id, "range", r.Header.Get("Range"), "firstBytes", nw, "total", total, "ttfb", time.Since(startedAt))
+	}
+	if wErr != nil || nr != nw {
+		panic(http.ErrAbortHandler)
+	}
+	if rErr != nil && rErr != io.EOF {
+		log.Error(ctx, "Error sending direct seek spatial stream", "id", id, rErr)
+		panic(http.ErrAbortHandler)
+	}
+
+	eof := rErr == io.EOF
+	for c < want && !eof {
+		toRead := int(min(int64(len(buf)), want-c))
+		n, err := sess.reader.Read(buf[:toRead])
+		if n > 0 {
+			sess.nextOffset += int64(n)
+			wn, wErr := w.Write(buf[:n])
+			if wn > 0 {
+				c += int64(wn)
+				_ = rc.Flush()
+			}
+			if wErr != nil || n != wn {
+				panic(http.ErrAbortHandler)
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				eof = true
+				break
+			}
+			log.Error(ctx, "Error sending direct seek spatial stream", "id", id, err)
+			panic(http.ErrAbortHandler)
+		}
+	}
+
+	if c < want {
+		pad, padErr := writeMP4FreePadding(w, want-c)
+		c += pad
+		_ = rc.Flush()
+		if padErr != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+
+	if !eof && c == want && end < total-1 {
+		parked = true
+		ms.parkSeekSession(sess)
+	}
+
+	log.Debug(ctx, "Direct seek fMP4 range completed", "id", id, "sentBytes", c, "elapsed", time.Since(startedAt))
+	return c, nil
 }
 
 func parseSingleByteRange(rangeHeader string, total int64) (int64, int64, bool) {
@@ -650,23 +1142,45 @@ func (s *Stream) serveLiveFMP4Range(ctx context.Context, w http.ResponseWriter, 
 	startedAt := time.Now()
 	log.Debug(ctx, "Live fMP4 range requested", "id", id, "range", r.Header.Get("Range"), "start", start, "end", end, "total", total)
 
-	if start > 0 {
-		if total-start <= 256 {
-			w.Header().Set("Accept-Ranges", "bytes")
-			w.Header().Set("Content-Type", s.ContentType())
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
-			w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
-			w.Header().Set("Cache-Control", "no-cache, no-transform")
-			w.Header().Set("X-Accel-Buffering", "no")
-			w.WriteHeader(http.StatusPartialContent)
-			n, err := io.CopyN(w, zeroReader{}, want)
-			_ = rc.Flush()
-			log.Debug(ctx, "Live fMP4 tail probe served with zero padding", "id", id, "start", start, "end", end, "total", total, "sentBytes", n, "elapsed", time.Since(startedAt))
-			if err != nil {
-				panic(http.ErrAbortHandler)
-			}
-			return n, nil
+	if start > 0 && total-start <= 256 {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", s.ContentType())
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusPartialContent)
+		n, err := io.CopyN(w, zeroReader{}, want)
+		_ = rc.Flush()
+		log.Debug(ctx, "Live fMP4 tail probe served with zero padding", "id", id, "start", start, "end", end, "total", total, "sentBytes", n, "elapsed", time.Since(startedAt))
+		if err != nil {
+			panic(http.ErrAbortHandler)
 		}
+		return n, nil
+	}
+
+	if headerSize, stride, _, _, layoutOK := s.fmp4Layout(); layoutOK && s.shouldDirectSeek(start, headerSize, stride) {
+		if s.ReadCloser != nil {
+			_ = s.Close()
+			s.spatialJob.ms.cancelSpatialNowIfIdle(s.spatialKey)
+		}
+		return s.serveDirectSeekFMP4Range(ctx, w, r, start, end, total, headerSize, stride)
+	}
+
+	if s.ReadCloser == nil {
+		if err := s.ensureSpatialCacheReader(ctx); err != nil {
+			return 0, err
+		}
+		if s.Seekable() {
+			if ct := s.ContentType(); ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			http.ServeContent(w, r, s.Name(), s.ModTime(), s)
+			return -1, nil
+		}
+	}
+
+	if start > 0 {
 		skipped, err := io.CopyN(io.Discard, s, start)
 		if err != nil && err != io.EOF {
 			log.Error(ctx, "Error skipping live transcoded stream to range start", "id", id, "start", start, err)
@@ -830,8 +1344,23 @@ func (s *Stream) Serve(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	}
 
 	if r.Method == http.MethodHead {
-		go func() { _, _ = io.Copy(io.Discard, s) }()
+		if s.ReadCloser != nil {
+			go func() { _, _ = io.Copy(io.Discard, s) }()
+		}
 		return -1, nil
+	}
+
+	if s.ReadCloser == nil {
+		if err := s.ensureSpatialCacheReader(ctx); err != nil {
+			return 0, err
+		}
+		if s.Seekable() {
+			if ct := s.ContentType(); ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			http.ServeContent(w, r, s.Name(), s.ModTime(), s)
+			return -1, nil
+		}
 	}
 
 	var src io.Reader = s
@@ -941,6 +1470,9 @@ func NewTranscodingCache() TranscodingCache {
 		consts.TranscodingCacheDir, consts.DefaultTranscodingCacheMaxItems,
 		func(ctx context.Context, arg cache.Item) (io.Reader, error) {
 			job := arg.(*streamJob)
+			if job.probeCacheOnly {
+				return nil, errSpatialCacheMiss
+			}
 			command := LookupTranscodeCommand(ctx, job.ms.ds, job.format)
 			if command == "" {
 				log.Error(ctx, "No transcoding command available", "format", job.format)
@@ -956,21 +1488,10 @@ func NewTranscodingCache() TranscodingCache {
 				return nil, err
 			}
 
-			// Choose the context that drives the ffmpeg process.
-			//
-			// When the limiter is enabled, force the request context so a
-			// client disconnect cancels ffmpeg and frees the slot promptly.
-			// Otherwise a client could open many transcodes, disconnect
-			// immediately, and still leave the configured cap's worth of
-			// ffmpeg processes draining in the background — which is exactly
-			// the DoS the limiter is meant to prevent.
-			//
-			// When the limiter is disabled, preserve the legacy behavior
-			// governed by Transcoding.EnableCancellation so unchanged configs
-			// keep their previous observable behavior.
 			var transcodingCtx context.Context
 			var cancelTranscode context.CancelFunc
 			var spatialID uint64
+			var spatialProduced *atomic.Int64
 			spatialUser := userName(ctx)
 			spatialKey := job.Key()
 			isSpatial := ffmpeg.IsSpatialMPVAvailable() && isSpatialToAAC(job.sourceCodec, job.format)
@@ -979,7 +1500,7 @@ func NewTranscodingCache() TranscodingCache {
 			} else {
 				transcodingCtx, cancelTranscode = context.WithTimeout(request.AddValues(context.Background(), ctx), 5*time.Minute)
 				if isSpatial {
-					spatialID = job.ms.registerSpatial(spatialUser, spatialKey, cancelTranscode)
+					spatialID, spatialProduced = job.ms.registerSpatial(spatialUser, spatialKey, cancelTranscode)
 				}
 			}
 			origRelease := release
@@ -1010,8 +1531,9 @@ func NewTranscodingCache() TranscodingCache {
 				log.Error(ctx, "Error starting transcoder", "id", job.mf.ID, err)
 				return nil, os.ErrInvalid
 			}
-			// Closing the reader releases the slot. The cache closes it when its copy ends;
-			// if the cache is not available, the caller does.
+			if spatialProduced != nil {
+				out = &countingReadCloser{ReadCloser: out, counter: spatialProduced}
+			}
 			return &releasingReadCloser{ReadCloser: out, release: release}, nil
 		})
 }

@@ -29,16 +29,19 @@ import (
 
 // TranscodeOptions contains all parameters for a transcoding operation.
 type TranscodeOptions struct {
-	Command     string
-	Format      string
-	FilePath    string
-	SourceCodec string
-	BitRate     int
-	SampleRate  int
-	Channels    int
-	BitDepth    int
-	Offset      int
-	Duration    float32
+	Command          string
+	Format           string
+	FilePath         string
+	SourceCodec      string
+	BitRate          int
+	SampleRate       int
+	Channels         int
+	BitDepth         int
+	Offset           int
+	Duration         float32
+	SpatialStartSec  float64
+	SpatialSkipHead  bool
+	SpatialSeqOffset uint32
 }
 
 type AudioProbeResult struct {
@@ -1242,13 +1245,16 @@ func buildFixedStrideSIDX(durationSec float32, stride int64) ([]byte, int) {
 }
 
 type fmp4DurationPatcher struct {
-	src        io.Reader
-	duration   float32
-	stride     int64
-	headerDone bool
-	eof        bool
-	buf        []byte
-	pos        int
+	src              io.Reader
+	duration         float32
+	stride           int64
+	skipHeader       bool
+	seqOffset        uint32
+	decodeTimeOffset uint64
+	headerDone       bool
+	eof              bool
+	buf              []byte
+	pos              int
 }
 
 func newFMP4DurationPatcher(src io.Reader, duration float32, bitRate int) *fmp4DurationPatcher {
@@ -1256,6 +1262,54 @@ func newFMP4DurationPatcher(src io.Reader, duration float32, bitRate int) *fmp4D
 		src:      src,
 		duration: duration,
 		stride:   spatialFMP4Stride(bitRate),
+	}
+}
+
+func newFMP4SeekPatcher(src io.Reader, bitRate int, seqOffset uint32, decodeTimeOffset uint64) *fmp4DurationPatcher {
+	return &fmp4DurationPatcher{
+		src:              src,
+		stride:           spatialFMP4Stride(bitRate),
+		skipHeader:       true,
+		seqOffset:        seqOffset,
+		decodeTimeOffset: decodeTimeOffset,
+	}
+}
+
+func patchFMP4Moof(moof []byte, seqOffset uint32, decodeTimeOffset uint64) {
+	for pos := 8; pos+8 <= len(moof); {
+		sz := int(binary.BigEndian.Uint32(moof[pos : pos+4]))
+		if sz < 8 || pos+sz > len(moof) {
+			break
+		}
+		switch string(moof[pos+4 : pos+8]) {
+		case "mfhd":
+			if seqOffset > 0 && sz >= 16 {
+				seq := binary.BigEndian.Uint32(moof[pos+12 : pos+16])
+				binary.BigEndian.PutUint32(moof[pos+12:pos+16], seq+seqOffset)
+			}
+		case "traf":
+			if decodeTimeOffset > 0 {
+				for tpos := pos + 8; tpos+8 <= pos+sz; {
+					tsz := int(binary.BigEndian.Uint32(moof[tpos : tpos+4]))
+					if tsz < 8 || tpos+tsz > pos+sz {
+						break
+					}
+					if string(moof[tpos+4:tpos+8]) == "tfdt" {
+						ver := moof[tpos+8]
+						if ver == 0 && tsz >= 16 {
+							cur := uint64(binary.BigEndian.Uint32(moof[tpos+12 : tpos+16]))
+							binary.BigEndian.PutUint32(moof[tpos+12:tpos+16], uint32(cur+decodeTimeOffset))
+						} else if ver == 1 && tsz >= 20 {
+							cur := binary.BigEndian.Uint64(moof[tpos+12 : tpos+20])
+							binary.BigEndian.PutUint64(moof[tpos+12:tpos+20], cur+decodeTimeOffset)
+						}
+						break
+					}
+					tpos += tsz
+				}
+			}
+		}
+		pos += sz
 	}
 }
 
@@ -1317,6 +1371,32 @@ func readMP4Box(src io.Reader) (string, []byte, error) {
 
 func (p *fmp4DurationPatcher) loadAndPatch() error {
 	const maxHeaderBytes = 64 * 1024
+	if p.skipHeader {
+		skipped := 0
+		for skipped < maxHeaderBytes {
+			boxType, box, err := readMP4Box(p.src)
+			if len(box) > 0 {
+				skipped += len(box)
+				if boxType == "ftyp" && err == nil {
+					continue
+				}
+				if boxType == "moov" && err == nil {
+					return nil
+				}
+				if boxType == "moof" || boxType == "mdat" {
+					if boxType == "moof" && (p.seqOffset > 0 || p.decodeTimeOffset > 0) {
+						patchFMP4Moof(box, p.seqOffset, p.decodeTimeOffset)
+					}
+					p.buf = append(p.buf, box...)
+					return err
+				}
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for len(p.buf) < maxHeaderBytes {
 		boxType, box, err := readMP4Box(p.src)
 		if len(box) > 0 {
@@ -1353,6 +1433,9 @@ func (p *fmp4DurationPatcher) loadNextFragment() error {
 		p.buf = box
 		p.pos = 0
 		return err
+	}
+	if p.seqOffset > 0 || p.decodeTimeOffset > 0 {
+		patchFMP4Moof(box, p.seqOffset, p.decodeTimeOffset)
 	}
 	nextType, nextBox, nextErr := readMP4Box(p.src)
 	pairLen := int64(len(box) + len(nextBox))
@@ -1522,6 +1605,27 @@ func patchFMP4Moov(moov []byte, durationSec float32, targetSize int) []byte {
 	return out
 }
 
+type skipBytesWriter struct {
+	w         io.Writer
+	remaining int64
+}
+
+func (s *skipBytesWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if s.remaining > 0 {
+		if int64(n) <= s.remaining {
+			s.remaining -= int64(n)
+			return n, nil
+		}
+		p = p[s.remaining:]
+		s.remaining = 0
+	}
+	if _, err := s.w.Write(p); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOptions) (io.ReadCloser, error) {
 	ffPath, err := ffmpegCmd()
 	if err != nil {
@@ -1537,9 +1641,11 @@ func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOpti
 		return e.transcodeSpatialWithMPVTempPCM(ctx, mPath, ffPath, encoder, opts)
 	}
 
-	workers := resolveSpatialWorkers()
-	if segments := buildSpatialSegments(opts.Offset, opts.Duration, workers); len(segments) > 1 {
-		return e.transcodeSpatialParallelWithMPV(ctx, mPath, ffPath, encoder, opts, workers, segments)
+	if !opts.SpatialSkipHead {
+		workers := resolveSpatialWorkers()
+		if segments := buildSpatialSegments(opts.Offset, opts.Duration, workers); len(segments) > 1 {
+			return e.transcodeSpatialParallelWithMPV(ctx, mPath, ffPath, encoder, opts, workers, segments)
+		}
 	}
 
 	pcmR, pcmW, err := os.Pipe()
@@ -1548,14 +1654,27 @@ func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOpti
 	}
 
 	pipeCtx, cancel := context.WithCancel(ctx)
-	mpvArgs := buildSpatialMPVArgs(opts, mPath, "/dev/fd/3")
+	var mpvArgs []string
+	var skipPCMBytes int64
+	mpvStart := float64(max(opts.Offset, 0))
+	if opts.SpatialSkipHead {
+		const preRollSec = 0.256
+		mpvStart = opts.SpatialStartSec
+		if mpvStart > preRollSec {
+			mpvStart -= preRollSec
+			skipPCMBytes = int64(math.Round(preRollSec*spatialPCMSampleRate)) * spatialPCMBytesPerFrame
+		}
+		mpvArgs = buildSpatialMPVSegmentArgs(opts, mPath, "/dev/fd/3", mpvStart, 0, true)
+	} else {
+		mpvArgs = buildSpatialMPVArgs(opts, mPath, "/dev/fd/3")
+	}
 	ffArgs := buildSpatialFFmpegArgs(opts, "pipe:0", encoder)
 
-	log.Debug(ctx, "Executing spatial mpv+ffmpeg pipeline", "codec", opts.SourceCodec, "offset", opts.Offset, "encoder", encoder, "mpv", append([]string{mPath}, mpvArgs...), "ffmpeg", append([]string{ffPath}, ffArgs...))
+	log.Debug(ctx, "Executing spatial mpv+ffmpeg pipeline", "codec", opts.SourceCodec, "offset", opts.Offset, "startSec", mpvStart, "seekMode", opts.SpatialSkipHead, "encoder", encoder, "mpv", append([]string{mPath}, mpvArgs...), "ffmpeg", append([]string{ffPath}, ffArgs...))
 
 	pr, pw := io.Pipe()
 
-	fCmd := exec.CommandContext(pipeCtx, ffPath, ffArgs...) // #nosec
+	fCmd := exec.CommandContext(pipeCtx, ffPath, ffArgs...)
 	fCmd.Stdin = pcmR
 	fCmd.Stdout = pw
 	ffStderr := &bytes.Buffer{}
@@ -1577,7 +1696,7 @@ func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOpti
 	_ = pcmR.Close()
 
 	var expectedBytes int64
-	if rem := float64(opts.Duration) - float64(max(opts.Offset, 0)); rem > 0 {
+	if rem := float64(opts.Duration) - mpvStart; rem > 0 {
 		expectedBytes = int64(math.Round(rem*spatialPCMSampleRate)) * spatialPCMBytesPerFrame
 	}
 
@@ -1588,7 +1707,11 @@ func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOpti
 			ffDone <- fCmd.Wait()
 		}()
 
-		_, _, mpvErr := runSpatialMPVSegment(pipeCtx, mPath, mpvArgs, pcmW, 0, 0, expectedBytes)
+		var pcmDst io.Writer = pcmW
+		if skipPCMBytes > 0 {
+			pcmDst = &skipBytesWriter{w: pcmW, remaining: skipPCMBytes}
+		}
+		_, _, mpvErr := runSpatialMPVSegment(pipeCtx, mPath, mpvArgs, pcmDst, 0, 0, expectedBytes)
 		_ = pcmW.Close()
 		if mpvErr != nil {
 			cancel()
@@ -1619,7 +1742,9 @@ func (e *ffmpeg) transcodeSpatialWithMPV(ctx context.Context, opts TranscodeOpti
 	}()
 
 	var reader io.Reader = pr
-	if remaining := opts.Duration - float32(opts.Offset); remaining > 0 {
+	if opts.SpatialSkipHead {
+		reader = newFMP4SeekPatcher(pr, opts.BitRate, opts.SpatialSeqOffset, uint64(opts.SpatialSeqOffset)*fmp4SIDXFragSamples)
+	} else if remaining := opts.Duration - float32(opts.Offset); remaining > 0 {
 		reader = newFMP4DurationPatcher(pr, remaining, opts.BitRate)
 	}
 	return &spatialPipeCmd{
