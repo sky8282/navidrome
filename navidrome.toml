@@ -4,24 +4,24 @@ SCANNER_ENABLED = false             #启用/禁用扫描仪。设置为 false �
 SCANNER_SCANONSTARTUP = false       #启用/禁用启动时扫描音乐库。设置为 false 禁用
 ScanSchedule = "0"                  # 使用“cron”语法配置定期扫描。要完全禁用它，请将其设置为“0”
 TranscodingCacheSize = "5000MB"     # 转码缓存的大小。设置为“0”可禁用缓存
-#挂载多个硬盘
+#挂载硬盘
 MusicFolder = "/Volumes/sata/music"
-#TRANSCODING_ENABLED= false #禁用转码
+TRANSCODING_ENABLED= false          #禁用转码
 ADDRESS = "0.0.0.0"
 PORT = "4533"
-DEFAULTLANGUAGE = "zh-Hans"                   # 设置 UI 从新浏览器登录时使用的默认语言。此值必须与 resources/
+DEFAULTLANGUAGE = "zh-Hans"                   # 设置 UI 从新浏览器登录时使用的默认语言
 MPVCMDTEMPLATE = "/Users/sky/Desktop/mpv"     # 用于构造 mpv 可执行文件调用的 Cmd 模板。用于自动存储塔模式
-FFmpegPath = "/opt/homebrew/bin/ffmpeg"       # ffmpeg 可执行文件的路径。当 Navidrome 找不到它，或者您想使用
-MPVPath = "/Users/sky/Desktop/mpv"            # mpv 路径
+FFmpegPath = "/opt/homebrew/bin/ffmpeg"       # ffmpeg 可执行文件的路径
+MPVPath = "/Users/sky/Desktop/mpv"            # mpv 可执行文件路径
 
-Transcoding.EnableCancellation = false
+Transcoding.EnableCancellation = true
 Transcoding.SpatialEnabled = true
 Transcoding.SpatialOutput = "binaural"
 Transcoding.SpatialEngine = "auto"
 Transcoding.SpatialMode = "mid"
 Transcoding.SpatialHRTF = "hrtf/D2.jochrtf"
 Transcoding.SpatialDialogueEnhancement = 0
-Transcoding.SpatialWorkers = 2        # 渲染的 mpv 进程数
+Transcoding.SpatialWorkers = 2        # mpv 进程数
 Transcoding.SpatialMPVArgs = "--ad-joc-output=binaural,--ad-joc-engine=openjoc,--ad-joc-layout=9.1.4,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=openjoc,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
 
 

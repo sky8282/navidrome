@@ -381,10 +381,17 @@ func (ms *mediaStreamer) NewStream(ctx context.Context, mf *model.MediaFile, req
 			bitRate = 0
 			s.format = format
 			s.bitRate = 0
-		} else if format == "raw" && !nativeSpatial && spatialMPVReady && isSpatialToAAC(sourceCodec, "aac") {
-			format = "aac"
-			s.format = format
-			bitRate = req.BitRate
+		} else if !nativeSpatial && spatialMPVReady && isSpatialToAAC(sourceCodec, "aac") {
+			if format != "aac" {
+				format = "aac"
+				s.format = format
+				if req.Format == "" || req.Format == "raw" {
+					bitRate = req.BitRate
+				} else {
+					bitRate = 0
+				}
+				s.bitRate = bitRate
+			}
 		}
 	}
 

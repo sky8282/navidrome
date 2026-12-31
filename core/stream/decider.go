@@ -141,17 +141,53 @@ func (s *deciderService) MakeDecision(ctx context.Context, mf *model.MediaFile, 
 		return decision, nil
 	}
 
-	// Try transcoding profiles (in order of preference)
-	for _, profile := range clientInfo.TranscodingProfiles {
-		if ts, transcodeFormat := s.computeTranscodedStream(ctx, src, &profile, clientInfo); ts != nil {
-			decision.CanTranscode = true
-			decision.TargetFormat = transcodeFormat
-			decision.TargetBitrate = ts.Bitrate
-			decision.TargetChannels = ts.Channels
-			decision.TargetSampleRate = ts.SampleRate
-			decision.TargetBitDepth = ts.BitDepth
-			decision.TranscodeStream = ts
-			break
+	if isSpatialMPVActive() && IsSpatialAudioCodec(src.Codec) {
+		for _, profile := range clientInfo.TranscodingProfiles {
+			_, tf := resolveTargetFormat(&profile)
+			if !strings.EqualFold(tf, "aac") {
+				continue
+			}
+			if ts, transcodeFormat := s.computeTranscodedStream(ctx, src, &profile, clientInfo); ts != nil {
+				decision.CanTranscode = true
+				decision.TargetFormat = transcodeFormat
+				decision.TargetBitrate = ts.Bitrate
+				decision.TargetChannels = ts.Channels
+				decision.TargetSampleRate = ts.SampleRate
+				decision.TargetBitDepth = ts.BitDepth
+				decision.TranscodeStream = ts
+				break
+			}
+		}
+		if !decision.CanTranscode {
+			fallbackProfile := Profile{
+				Container:  "mp4",
+				AudioCodec: "aac",
+				Protocol:   ProtocolHTTP,
+			}
+			if ts, transcodeFormat := s.computeTranscodedStream(ctx, src, &fallbackProfile, clientInfo); ts != nil {
+				decision.CanTranscode = true
+				decision.TargetFormat = transcodeFormat
+				decision.TargetBitrate = ts.Bitrate
+				decision.TargetChannels = ts.Channels
+				decision.TargetSampleRate = ts.SampleRate
+				decision.TargetBitDepth = ts.BitDepth
+				decision.TranscodeStream = ts
+			}
+		}
+	}
+
+	if !decision.CanTranscode {
+		for _, profile := range clientInfo.TranscodingProfiles {
+			if ts, transcodeFormat := s.computeTranscodedStream(ctx, src, &profile, clientInfo); ts != nil {
+				decision.CanTranscode = true
+				decision.TargetFormat = transcodeFormat
+				decision.TargetBitrate = ts.Bitrate
+				decision.TargetChannels = ts.Channels
+				decision.TargetSampleRate = ts.SampleRate
+				decision.TargetBitDepth = ts.BitDepth
+				decision.TranscodeStream = ts
+				break
+			}
 		}
 	}
 
