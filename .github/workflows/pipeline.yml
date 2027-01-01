@@ -384,8 +384,8 @@ jobs:
           DOCKER_ONLY: ${{ inputs.docker_only }}
           PUSH_GHCR: ${{ inputs.push_ghcr }}
           PUSH_DOCKERHUB: ${{ inputs.push_dockerhub }}
-          HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
-          HUB_PASSWORD: ${{ secrets.DOCKER_HUB_PASSWORD || secrets.DOCKER_HUB_TOKEN }}
+          HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME || secrets.DOCKERHUB_USERNAME || vars.DOCKER_HUB_USERNAME || 'sky8282' }}
+          HUB_PASSWORD: ${{ secrets.DOCKER_HUB_PASSWORD || secrets.DOCKER_HUB_TOKEN || secrets.DOCKERHUB_TOKEN }}
           HUB_REPO: ${{ vars.DOCKER_HUB_REPO || 'sky8282/navidrome' }}
         run: |
           GHCR_ENABLED="false"
@@ -396,8 +396,8 @@ jobs:
           fi
 
           if [ "$PUSH_DOCKERHUB" = "true" ]; then
-            if [ -z "$HUB_USERNAME" ] || [ -z "$HUB_PASSWORD" ]; then
-              echo "::error::已勾选推送到 Docker Hub，但未配置 Secrets（DOCKER_HUB_USERNAME 与 DOCKER_HUB_PASSWORD 或 DOCKER_HUB_TOKEN）。"
+            if [ -z "$HUB_PASSWORD" ]; then
+              echo "::error::已勾选推送到 Docker Hub，但未读取到 Token Secret（请确认已在 Repository secrets 中配置 DOCKER_HUB_TOKEN / DOCKER_HUB_PASSWORD / DOCKERHUB_TOKEN）。"
               exit 1
             fi
             DOCKERHUB_ENABLED="true"
@@ -463,8 +463,8 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           hub_repository: ${{ needs.check-push-enabled.outputs.dockerhub_enabled == 'true' && needs.check-push-enabled.outputs.dockerhub_repo || '' }}
-          hub_username: ${{ needs.check-push-enabled.outputs.dockerhub_enabled == 'true' && secrets.DOCKER_HUB_USERNAME || '' }}
-          hub_password: ${{ needs.check-push-enabled.outputs.dockerhub_enabled == 'true' && (secrets.DOCKER_HUB_PASSWORD || secrets.DOCKER_HUB_TOKEN) || '' }}
+          hub_username: ${{ needs.check-push-enabled.outputs.dockerhub_enabled == 'true' && (secrets.DOCKER_HUB_USERNAME || secrets.DOCKERHUB_USERNAME || vars.DOCKER_HUB_USERNAME || 'sky8282') || '' }}
+          hub_password: ${{ needs.check-push-enabled.outputs.dockerhub_enabled == 'true' && (secrets.DOCKER_HUB_PASSWORD || secrets.DOCKER_HUB_TOKEN || secrets.DOCKERHUB_TOKEN) || '' }}
           custom_tag: ${{ needs.git-version.outputs.docker_tag }}
 
       - name: Build Binaries
@@ -626,8 +626,8 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           hub_repository: ${{ needs.check-push-enabled.outputs.dockerhub_repo }}
-          hub_username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          hub_password: ${{ secrets.DOCKER_HUB_PASSWORD || secrets.DOCKER_HUB_TOKEN }}
+          hub_username: ${{ secrets.DOCKER_HUB_USERNAME || secrets.DOCKERHUB_USERNAME || vars.DOCKER_HUB_USERNAME || 'sky8282' }}
+          hub_password: ${{ secrets.DOCKER_HUB_PASSWORD || secrets.DOCKER_HUB_TOKEN || secrets.DOCKERHUB_TOKEN }}
           custom_tag: ${{ needs.git-version.outputs.docker_tag }}
 
       - name: Create manifest list and push to Docker Hub
