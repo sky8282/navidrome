@@ -7,16 +7,21 @@ on:
         type: boolean
         required: false
         default: true
+      push_ghcr:
+        description: "推送容器镜像到 GHCR (ghcr.io/sky8282/navidrome)"
+        type: boolean
+        required: false
+        default: true
+      push_dockerhub:
+        description: "推送容器镜像到 Docker Hub (sky8282/navidrome)"
+        type: boolean
+        required: false
+        default: true
       publish_release:
         description: "发布 GitHub Releases（需先取消勾选上方“仅编译推送容器必备项”）"
         type: boolean
         required: false
         default: false
-      push_docker:
-        description: "推送容器镜像到 GHCR（若配置了 Docker Hub 账号则同时推送）"
-        type: boolean
-        required: false
-        default: true
       release_tag:
         description: "自定义版本号（如 v0.65.1；留空则自动基于最新 Tag 生成）"
         type: string
@@ -53,7 +58,6 @@ jobs:
           INPUT_TAG: ${{ inputs.release_tag }}
           DOCKER_ONLY: ${{ inputs.docker_only }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
-          PUSH_DOCKER: ${{ inputs.push_docker }}
         run: |
           LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.65.0")
           GIT_SHA=$(git rev-parse --short HEAD)
@@ -370,12 +374,56 @@ jobs:
     outputs:
       ghcr_enabled: ${{ steps.check.outputs.ghcr_enabled }}
       dockerhub_enabled: ${{ steps.check.outputs.dockerhub_enabled }}
+      any_docker_enabled: ${{ steps.check.outputs.any_docker_enabled }}
+      ghcr_image: ${{ steps.check.outputs.ghcr_image }}
+      dockerhub_repo: ${{ steps.check.outputs.dockerhub_repo }}
     steps:
       - name: Resolve Docker push targets
         id: check
+        env:
+          DOCKER_ONLY: ${{ inputs.docker_only }}
+          PUSH_GHCR: ${{ inputs.push_ghcr }}
+          PUSH_DOCKERHUB: ${{ inputs.push_dockerhub }}
+          HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+          HUB_PASSWORD: ${{ secrets.DOCKER_HUB_PASSWORD || secrets.DOCKER_HUB_TOKEN }}
+          HUB_REPO: ${{ vars.DOCKER_HUB_REPO || 'sky8282/navidrome' }}
         run: |
-          echo "ghcr_enabled=${{ inputs.docker_only == true || inputs.push_docker == true }}" >> "$GITHUB_OUTPUT"
-          echo "dockerhub_enabled=${{ (inputs.docker_only == true || inputs.push_docker == true) && secrets.DOCKER_HUB_USERNAME != '' && secrets.DOCKER_HUB_PASSWORD != '' && vars.DOCKER_HUB_REPO != '' }}" >> "$GITHUB_OUTPUT"
+          GHCR_ENABLED="false"
+          DOCKERHUB_ENABLED="false"
+
+          if [ "$PUSH_GHCR" = "true" ]; then
+            GHCR_ENABLED="true"
+          fi
+
+          if [ "$PUSH_DOCKERHUB" = "true" ]; then
+            if [ -z "$HUB_USERNAME" ] || [ -z "$HUB_PASSWORD" ]; then
+              echo "::error::已勾选推送到 Docker Hub，但未配置 Secrets（DOCKER_HUB_USERNAME 与 DOCKER_HUB_PASSWORD 或 DOCKER_HUB_TOKEN）。"
+              exit 1
+            fi
+            DOCKERHUB_ENABLED="true"
+          fi
+
+          ANY_DOCKER="false"
+          if [ "$GHCR_ENABLED" = "true" ] || [ "$DOCKERHUB_ENABLED" = "true" ]; then
+            ANY_DOCKER="true"
+          fi
+
+          if [ "$DOCKER_ONLY" = "true" ] && [ "$ANY_DOCKER" != "true" ]; then
+            echo "::error::已勾选“仅编译推送容器必备项”，请至少勾选 GHCR 或 Docker Hub 中的一个目标仓库。"
+            exit 1
+          fi
+
+          GHCR_IMAGE=$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          HUB_REPO_LOWER=$(echo "${HUB_REPO}" | tr '[:upper:]' '[:lower:]')
+
+          echo "ghcr_enabled=${GHCR_ENABLED}" >> "$GITHUB_OUTPUT"
+          echo "dockerhub_enabled=${DOCKERHUB_ENABLED}" >> "$GITHUB_OUTPUT"
+          echo "any_docker_enabled=${ANY_DOCKER}" >> "$GITHUB_OUTPUT"
+          echo "ghcr_image=${GHCR_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "dockerhub_repo=${HUB_REPO_LOWER}" >> "$GITHUB_OUTPUT"
+
+          echo "GHCR_ENABLED=${GHCR_ENABLED} (${GHCR_IMAGE})"
+          echo "DOCKERHUB_ENABLED=${DOCKERHUB_ENABLED} (${HUB_REPO_LOWER})"
 
   build:
     name: Build (${{ matrix.platform }})
@@ -384,7 +432,7 @@ jobs:
       always() &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
-      (inputs.docker_only == true || inputs.publish_release == true || inputs.push_docker == true)
+      (needs.check-push-enabled.outputs.any_docker_enabled == 'true' || (inputs.publish_release == true && inputs.docker_only != true))
     permissions:
       contents: read
       packages: write
@@ -396,7 +444,7 @@ jobs:
       IS_LINUX: ${{ startsWith(matrix.platform, 'linux/') && 'true' || 'false' }}
       IS_ARMV5: ${{ matrix.platform == 'linux/arm/v5' && 'true' || 'false' }}
       SHOULD_BUILD_BINARIES: ${{ inputs.publish_release == true && inputs.docker_only != true && 'true' || 'false' }}
-      SHOULD_PUSH_DOCKER: ${{ needs.check-push-enabled.outputs.ghcr_enabled == 'true' && 'true' || 'false' }}
+      SHOULD_PUSH_DOCKER: ${{ needs.check-push-enabled.outputs.any_docker_enabled == 'true' && 'true' || 'false' }}
       DOCKER_BUILD_SUMMARY: false
       GIT_SHA: ${{ needs.git-version.outputs.git_sha }}
       GIT_TAG: ${{ needs.git-version.outputs.git_tag }}
@@ -414,9 +462,9 @@ jobs:
         id: docker
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          hub_repository: ${{ vars.DOCKER_HUB_REPO }}
-          hub_username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          hub_password: ${{ secrets.DOCKER_HUB_PASSWORD }}
+          hub_repository: ${{ needs.check-push-enabled.outputs.dockerhub_enabled == 'true' && needs.check-push-enabled.outputs.dockerhub_repo || '' }}
+          hub_username: ${{ needs.check-push-enabled.outputs.dockerhub_enabled == 'true' && secrets.DOCKER_HUB_USERNAME || '' }}
+          hub_password: ${{ needs.check-push-enabled.outputs.dockerhub_enabled == 'true' && (secrets.DOCKER_HUB_PASSWORD || secrets.DOCKER_HUB_TOKEN) || '' }}
           custom_tag: ${{ needs.git-version.outputs.docker_tag }}
 
       - name: Build Binaries
@@ -470,8 +518,8 @@ jobs:
             GIT_SHA=${{ env.GIT_SHA }}
             GIT_TAG=${{ env.GIT_TAG }}
           outputs: |
-            type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
-            ${{ steps.docker.outputs.hub_enabled == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.docker.outputs.hub_repository) || '' }}
+            ${{ needs.check-push-enabled.outputs.ghcr_enabled == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.check-push-enabled.outputs.ghcr_image) || '' }}
+            ${{ needs.check-push-enabled.outputs.dockerhub_enabled == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.check-push-enabled.outputs.dockerhub_repo) || '' }}
 
       - name: Export digest
         if: env.SHOULD_PUSH_DOCKER == 'true' && env.IS_LINUX == 'true' && env.IS_ARMV5 == 'false'
@@ -558,11 +606,10 @@ jobs:
       needs.git-version.result == 'success' &&
       needs.check-push-enabled.result == 'success' &&
       needs.check-push-enabled.outputs.dockerhub_enabled == 'true'
-    continue-on-error: true
     env:
       GIT_SHA: ${{ needs.git-version.outputs.git_sha }}
       DOCKER_TAG: ${{ needs.git-version.outputs.docker_tag }}
-      DOCKER_HUB_REPO: ${{ vars.DOCKER_HUB_REPO }}
+      DOCKER_HUB_REPO: ${{ needs.check-push-enabled.outputs.dockerhub_repo }}
     steps:
       - uses: actions/checkout@v7
 
@@ -578,9 +625,9 @@ jobs:
         id: docker
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          hub_repository: ${{ vars.DOCKER_HUB_REPO }}
+          hub_repository: ${{ needs.check-push-enabled.outputs.dockerhub_repo }}
           hub_username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          hub_password: ${{ secrets.DOCKER_HUB_PASSWORD }}
+          hub_password: ${{ secrets.DOCKER_HUB_PASSWORD || secrets.DOCKER_HUB_TOKEN }}
           custom_tag: ${{ needs.git-version.outputs.docker_tag }}
 
       - name: Create manifest list and push to Docker Hub
@@ -591,13 +638,12 @@ jobs:
           retry_wait_seconds: 30
           command: |
             cd /tmp/digests
-            REGISTRY_IMAGE=$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
             HUB_IMAGE=$(echo "${DOCKER_HUB_REPO}" | tr '[:upper:]' '[:lower:]')
             TAG_ARGS="-t ${HUB_IMAGE}:latest -t ${HUB_IMAGE}:sha-${GIT_SHA}"
             if [ -n "$DOCKER_TAG" ]; then
               TAG_ARGS="$TAG_ARGS -t ${HUB_IMAGE}:${DOCKER_TAG#v}"
             fi
-            docker buildx imagetools create $TAG_ARGS $(printf "${REGISTRY_IMAGE}@sha256:%s " *)
+            docker buildx imagetools create $TAG_ARGS $(printf "${HUB_IMAGE}@sha256:%s " *)
 
       - name: Inspect image in Docker Hub
         run: |
@@ -610,7 +656,11 @@ jobs:
     permissions:
       actions: write
     needs: [push-manifest-ghcr, push-manifest-dockerhub]
-    if: always() && needs.push-manifest-ghcr.result == 'success'
+    if: >-
+      always() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.push-manifest-ghcr.result == 'success' || needs.push-manifest-dockerhub.result == 'success')
     steps:
       - name: Delete unnecessary digest artifacts
         env:
