@@ -27,6 +27,150 @@
 
 ---
 
+## 容器安装与使用指南
+
+本定制版容器镜像基于 **Debian Trixie** 构建，原生提供 **`linux/amd64`** 与 **`linux/arm64`** 双架构，已内置 **`mpv-openJOC`**（`/usr/local/bin/mpv`）、全套 **HRTF 空间音频模型文件**（`/usr/local/bin/hrtf/`）及 **`ffmpeg` / `ffprobe`**，开箱即支持 AC-3 JOC、AC-4 A-JOC、AC-4 IMS 后台实时双耳渲染与 MV 直出。
+
+### 1. 拉取镜像
+
+支持 GitHub Container Registry（GHCR）与 Docker Hub 两个镜像源，二选一即可：
+
+```bash
+# GHCR
+docker pull ghcr.io/sky8282/navidrome:latest
+
+# Docker Hub
+docker pull sky8282/navidrome:latest
+```
+
+### 2. Docker Compose 部署（推荐）
+
+创建 `docker-compose.yml`（请将 `/path/to/data` 与 `/path/to/music` 替换为宿主机实际目录；如需使用 Docker Hub，将 `image` 改为 `sky8282/navidrome:latest`）：
+
+```yaml
+services:
+  navidrome:
+    image: ghcr.io/sky8282/navidrome:latest
+    container_name: navidrome
+    restart: unless-stopped
+    ports:
+      - "4533:4533"
+    environment:
+      TZ: Asia/Shanghai
+      ND_PORT: 4533
+      ND_MUSICFOLDER: /music
+      ND_DATAFOLDER: /data
+      ND_CONFIGFILE: /data/navidrome.toml
+      ND_LOGLEVEL: info
+      ND_TRANSCODINGCACHESIZE: 2GB
+      ND_MPVPATH: /usr/local/bin/mpv
+      ND_TRANSCODING_ENABLECANCELLATION: "true"
+      ND_TRANSCODING_SPATIALENABLED: "true"
+      ND_TRANSCODING_SPATIALOUTPUT: binaural
+      ND_TRANSCODING_SPATIALENGINE: auto
+      ND_TRANSCODING_SPATIALMODE: mid
+      ND_TRANSCODING_SPATIALHRTF: /usr/local/bin/hrtf/D2.jochrtf
+      ND_TRANSCODING_SPATIALDIALOGUEENHANCEMENT: 0
+      ND_TRANSCODING_SPATIALWORKERS: 1
+      ND_TRANSCODING_SPATIALMPVARGS: "--ad-joc-output=binaural,--ad-joc-engine=legacy,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=legacy,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
+    volumes:
+      - /path/to/data:/data
+      - /path/to/music:/music:ro
+```
+
+启动容器：
+
+```bash
+docker compose up -d
+```
+
+### 3. Docker CLI 快速启动
+
+```bash
+docker run -d \
+  --name navidrome \
+  --restart unless-stopped \
+  -p 4533:4533 \
+  -e TZ=Asia/Shanghai \
+  -e ND_TRANSCODINGCACHESIZE=2GB \
+  -e ND_MPVPATH=/usr/local/bin/mpv \
+  -e ND_TRANSCODING_ENABLECANCELLATION=true \
+  -e ND_TRANSCODING_SPATIALENABLED=true \
+  -e ND_TRANSCODING_SPATIALOUTPUT=binaural \
+  -e ND_TRANSCODING_SPATIALENGINE=auto \
+  -e ND_TRANSCODING_SPATIALMODE=mid \
+  -e ND_TRANSCODING_SPATIALHRTF=/usr/local/bin/hrtf/D2.jochrtf \
+  -e ND_TRANSCODING_SPATIALDIALOGUEENHANCEMENT=0 \
+  -e ND_TRANSCODING_SPATIALWORKERS=1 \
+  -e ND_TRANSCODING_SPATIALMPVARGS="--ad-joc-output=binaural,--ad-joc-engine=legacy,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=legacy,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30" \
+  -v /path/to/data:/data \
+  -v /path/to/music:/music:ro \
+  ghcr.io/sky8282/navidrome:latest
+```
+
+### 4. 配置文件与空间音频参数说明
+
+镜像已通过 `Dockerfile` 预置全套空间音频 `ENV` 环境变量，在飞牛、群晖、Portainer 等 Docker 管理界面创建容器时会自动带出，可直接修改并重启生效；首次启动若 `/data/navidrome.toml` 不存在，容器也会自动释放默认配置模板：
+
+```toml
+MPVPath = "/usr/local/bin/mpv"
+TranscodingCacheSize = "2GB"
+EnableMediaFileCoverArt = true
+
+Transcoding.EnableCancellation = true
+Transcoding.SpatialEnabled = true
+Transcoding.SpatialOutput = "binaural"
+Transcoding.SpatialEngine = "auto"
+Transcoding.SpatialMode = "mid"
+Transcoding.SpatialHRTF = "/usr/local/bin/hrtf/D2.jochrtf"
+Transcoding.SpatialDialogueEnhancement = 0
+Transcoding.SpatialWorkers = 1
+Transcoding.SpatialMPVArgs = "--ad-joc-output=binaural,--ad-joc-engine=legacy,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=legacy,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
+```
+
+| 配置项（`navidrome.toml`） | 对应环境变量 | 说明 |
+| :--- | :--- | :--- |
+| `MPVPath` | `ND_MPVPATH` | 容器内 `mpv-openJOC` 路径，固定为 `/usr/local/bin/mpv` |
+| `Transcoding.EnableCancellation` | `ND_TRANSCODING_ENABLECANCELLATION` | 切歌或断开连接时自动取消空闲转码任务，建议开启（`true`） |
+| `Transcoding.SpatialEnabled` | `ND_TRANSCODING_SPATIALENABLED` | 开启后台空间音频解码与双耳渲染（`true`） |
+| `Transcoding.SpatialOutput` | `ND_TRANSCODING_SPATIALOUTPUT` | 空间音频输出模式，浏览器/移动端推荐使用 `binaural` |
+| `Transcoding.SpatialEngine` | `ND_TRANSCODING_SPATIALENGINE` | 解码渲染引擎，可选 `auto` / `openjoc` / `legacy` |
+| `Transcoding.SpatialMode` | `ND_TRANSCODING_SPATIALMODE` | 空间混响/房间模式，如 `mid` |
+| `Transcoding.SpatialHRTF` | `ND_TRANSCODING_SPATIALHRTF` | HRTF 文件**绝对路径**（容器工作目录为 `/app`，不可仅写相对路径 `hrtf/D2.jochrtf`；推荐 `/usr/local/bin/hrtf/D2.jochrtf`） |
+| `Transcoding.SpatialDialogueEnhancement` | `ND_TRANSCODING_SPATIALDIALOGUEENHANCEMENT` | 对白增强级别（`0`–`12`），默认 `0` |
+| `Transcoding.SpatialWorkers` | `ND_TRANSCODING_SPATIALWORKERS` | 空间音频并行 `mpv` 进程数，默认 `1`（视宿主机 CPU 性能按需调高） |
+| `Transcoding.SpatialMPVArgs` | `ND_TRANSCODING_SPATIALMPVARGS` | 额外透传给 `mpv` 的逗号分隔参数（如增益、固定头部追踪、声场旋转等） |
+| `TranscodingCacheSize` | `ND_TRANSCODINGCACHESIZE` | 转码与空间音频分片缓存上限，建议至少 `1GB`–`2GB` |
+
+* **配置优先级与清空提示**：`ND_*` 环境变量优先级高于 `navidrome.toml`，在 Docker 界面改为任意非空值并重启容器即可直接覆盖生效；若希望**彻底清空**默认 `SpatialMPVArgs`，除了清空环境变量外，还需同步将 `/data/navidrome.toml` 中的 `Transcoding.SpatialMPVArgs` 改为 `""` 或注释掉（空环境变量会回退读取 `.toml`）。
+* **镜像内置 HRTF 文件（`/usr/local/bin/hrtf/`）**：包含 `D1.jochrtf`、`D2.jochrtf`、`H3.jochrtf`–`H20.jochrtf`、`HRIR_SONICOM_48000.sofa` 与 `layout_64ch.json`，可直接按听感切换；如需使用自定义 `.jochrtf` / `.sofa`，可放入 `/data/` 并指向 `/data/你的文件.jochrtf`。
+* **缓存自动隔离**：修改上述任意空间音频参数后，转码缓存键会自动变更，无需手动清空 `<CacheFolder>/transcoding/spatial`。
+* **文件权限提示**：如宿主机音乐目录权限较严格，请确保容器进程对 `/music` 具备读取权限，对 `/data` 具备读写权限。
+
+### 5. 部署校验
+
+启动后执行以下命令，确认 `mpv-openJOC`、OpenJOC/AC-4 参数与内置 HRTF 目录均已就绪：
+
+```bash
+docker exec navidrome sh -c '
+which mpv ffmpeg ffprobe
+/usr/local/bin/mpv --version | head -n 2
+/usr/local/bin/mpv --list-options | grep -E "ad-joc|ad-ac4" | head -n 8
+ls -la /usr/local/bin/hrtf
+'
+```
+
+看到 `mpv v0.41.0`、`--ad-ac4-*` / `--ad-joc-*` 参数列表及 `.jochrtf` 文件清单即表示容器环境完全正常。
+
+### 6. 客户端使用指南
+
+* **浏览器 WebUI / 移动端（iOS / Android）**：打开 `http://<服务器IP>:4533` 创建管理员账号并等待首次扫描完成即可播放。播放 AC-3 JOC / AC-4 A-JOC / AC-4 IMS 时后台自动调用 `mpv-openJOC` 实时双耳渲染为 2ch/48kHz fMP4 并支持任意拖动进度条；MV 视频强制 `raw` 直出。
+* **Feishin 桌面端 / mpv 原生客户端**：直接连接 `http://<服务器IP>:4533`，服务端会自动识别并透传空间音频原始码流供客户端本地渲染与 3D 声场可视化，同时自动返回双语逐字 ELRC 歌词。
+* **箭头音乐（Amcfy Music）/ DS Cloud 等 Subsonic 客户端**：正常填写服务器地址与账号即可自动匹配对应协议的双语歌词与封面展示。
+* **独立运行提醒**：本定制镜像已内置完整空间音频转码引擎，直接访问 `4533` 即可使用，无需再叠加外部空间音频反代。
+
+---
+
 ## 一、跨端双语逐字歌词兼容
 
 ### 请求分发与歌词转换流程

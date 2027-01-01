@@ -14,8 +14,8 @@ CONFIGFILE = "/data/navidrome.toml"
 ADDRESS = "0.0.0.0"
 PORT = "4533"
 DEFAULTLANGUAGE = "zh-Hans"           # UI 默认语言
-FFmpegPath = "/usr/bin/ffmpeg"        # 容器内 Alpine 默认 ffmpeg 路径
-MPVPath = "/usr/local/bin/mpv"        # 容器内 Alpine 默认 mpv 路径
+FFmpegPath = "/usr/bin/ffmpeg"        # 容器内 ffmpeg 路径
+MPVPath = "/usr/local/bin/mpv"        # 容器置 mpv-openJOC 路径
 #MPVCMDTEMPLATE = ""                  # 如需自定义 mpv 调用参数再取消注释
 
 Transcoding.EnableCancellation = true
@@ -23,7 +23,7 @@ Transcoding.SpatialEnabled = true
 Transcoding.SpatialOutput = "binaural"
 Transcoding.SpatialEngine = "auto"
 Transcoding.SpatialMode = "mid"
-Transcoding.SpatialHRTF = "hrtf/D2.jochrtf"
+Transcoding.SpatialHRTF = "/usr/local/bin/hrtf/D2.jochrtf"
 Transcoding.SpatialDialogueEnhancement = 0
 Transcoding.SpatialWorkers = 1        # mpv 进程数 （视 cpu 性能而定）
 Transcoding.SpatialMPVArgs = "--ad-joc-output=binaural,--ad-joc-engine=legacy,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=legacy,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"

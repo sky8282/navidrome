@@ -27,6 +27,150 @@ This fork is built on top of Navidrome 0.65. Without requiring changes to third-
 
 ---
 
+## Docker Installation & Usage Guide
+
+This custom Docker image is built on **Debian Trixie** with native **`linux/amd64`** and **`linux/arm64`** multi-arch support. It ships pre-bundled with **`mpv-openJOC`** (`/usr/local/bin/mpv`), the full **HRTF profile bundle** (`/usr/local/bin/hrtf/`), and **`ffmpeg` / `ffprobe`**, enabling out-of-the-box real-time binaural rendering for AC-3 JOC, AC-4 A-JOC, and AC-4 IMS alongside video direct play.
+
+### 1. Pull Image
+
+Available on both GitHub Container Registry (GHCR) and Docker Hub:
+
+```bash
+# GHCR
+docker pull ghcr.io/sky8282/navidrome:latest
+
+# Docker Hub
+docker pull sky8282/navidrome:latest
+```
+
+### 2. Docker Compose (Recommended)
+
+Create a `docker-compose.yml` file (replace `/path/to/data` and `/path/to/music` with your host paths; change `image` to `sky8282/navidrome:latest` if pulling from Docker Hub):
+
+```yaml
+services:
+  navidrome:
+    image: ghcr.io/sky8282/navidrome:latest
+    container_name: navidrome
+    restart: unless-stopped
+    ports:
+      - "4533:4533"
+    environment:
+      TZ: UTC
+      ND_PORT: 4533
+      ND_MUSICFOLDER: /music
+      ND_DATAFOLDER: /data
+      ND_CONFIGFILE: /data/navidrome.toml
+      ND_LOGLEVEL: info
+      ND_TRANSCODINGCACHESIZE: 2GB
+      ND_MPVPATH: /usr/local/bin/mpv
+      ND_TRANSCODING_ENABLECANCELLATION: "true"
+      ND_TRANSCODING_SPATIALENABLED: "true"
+      ND_TRANSCODING_SPATIALOUTPUT: binaural
+      ND_TRANSCODING_SPATIALENGINE: auto
+      ND_TRANSCODING_SPATIALMODE: mid
+      ND_TRANSCODING_SPATIALHRTF: /usr/local/bin/hrtf/D2.jochrtf
+      ND_TRANSCODING_SPATIALDIALOGUEENHANCEMENT: 0
+      ND_TRANSCODING_SPATIALWORKERS: 1
+      ND_TRANSCODING_SPATIALMPVARGS: "--ad-joc-output=binaural,--ad-joc-engine=legacy,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=legacy,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
+    volumes:
+      - /path/to/data:/data
+      - /path/to/music:/music:ro
+```
+
+Start the container:
+
+```bash
+docker compose up -d
+```
+
+### 3. Docker CLI Quick Start
+
+```bash
+docker run -d \
+  --name navidrome \
+  --restart unless-stopped \
+  -p 4533:4533 \
+  -e TZ=UTC \
+  -e ND_TRANSCODINGCACHESIZE=2GB \
+  -e ND_MPVPATH=/usr/local/bin/mpv \
+  -e ND_TRANSCODING_ENABLECANCELLATION=true \
+  -e ND_TRANSCODING_SPATIALENABLED=true \
+  -e ND_TRANSCODING_SPATIALOUTPUT=binaural \
+  -e ND_TRANSCODING_SPATIALENGINE=auto \
+  -e ND_TRANSCODING_SPATIALMODE=mid \
+  -e ND_TRANSCODING_SPATIALHRTF=/usr/local/bin/hrtf/D2.jochrtf \
+  -e ND_TRANSCODING_SPATIALDIALOGUEENHANCEMENT=0 \
+  -e ND_TRANSCODING_SPATIALWORKERS=1 \
+  -e ND_TRANSCODING_SPATIALMPVARGS="--ad-joc-output=binaural,--ad-joc-engine=legacy,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=legacy,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30" \
+  -v /path/to/data:/data \
+  -v /path/to/music:/music:ro \
+  ghcr.io/sky8282/navidrome:latest
+```
+
+### 4. Configuration & Spatial Audio Options
+
+All spatial audio `ENV` variables are pre-declared in the `Dockerfile`, so Docker UIs (fnOS, Synology, Portainer, etc.) automatically display them for quick editing. On first startup, if `/data/navidrome.toml` does not exist, the container also copies the default template:
+
+```toml
+MPVPath = "/usr/local/bin/mpv"
+TranscodingCacheSize = "2GB"
+EnableMediaFileCoverArt = true
+
+Transcoding.EnableCancellation = true
+Transcoding.SpatialEnabled = true
+Transcoding.SpatialOutput = "binaural"
+Transcoding.SpatialEngine = "auto"
+Transcoding.SpatialMode = "mid"
+Transcoding.SpatialHRTF = "/usr/local/bin/hrtf/D2.jochrtf"
+Transcoding.SpatialDialogueEnhancement = 0
+Transcoding.SpatialWorkers = 1
+Transcoding.SpatialMPVArgs = "--ad-joc-output=binaural,--ad-joc-engine=legacy,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=legacy,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
+```
+
+| Config Key (`navidrome.toml`) | Environment Variable | Description |
+| :--- | :--- | :--- |
+| `MPVPath` | `ND_MPVPATH` | Path to bundled `mpv-openJOC` inside the container (`/usr/local/bin/mpv`) |
+| `Transcoding.EnableCancellation` | `ND_TRANSCODING_ENABLECANCELLATION` | Cancel idle transcode jobs when switching tracks or disconnecting (`true` recommended) |
+| `Transcoding.SpatialEnabled` | `ND_TRANSCODING_SPATIALENABLED` | Enable backend spatial audio decoding and binaural rendering (`true`) |
+| `Transcoding.SpatialOutput` | `ND_TRANSCODING_SPATIALOUTPUT` | Spatial output mode (`binaural` recommended for browsers and mobile clients) |
+| `Transcoding.SpatialEngine` | `ND_TRANSCODING_SPATIALENGINE` | Spatial rendering engine (`auto`, `openjoc`, or `legacy`) |
+| `Transcoding.SpatialMode` | `ND_TRANSCODING_SPATIALMODE` | Virtual room / spatial mode (e.g., `mid`) |
+| `Transcoding.SpatialHRTF` | `ND_TRANSCODING_SPATIALHRTF` | **Absolute path** to the HRTF profile (container `WORKDIR` is `/app`, so relative `hrtf/D2.jochrtf` will not resolve; recommended `/usr/local/bin/hrtf/D2.jochrtf`) |
+| `Transcoding.SpatialDialogueEnhancement` | `ND_TRANSCODING_SPATIALDIALOGUEENHANCEMENT` | Dialogue enhancement level (`0`–`12`, default `0`) |
+| `Transcoding.SpatialWorkers` | `ND_TRANSCODING_SPATIALWORKERS` | Parallel spatial `mpv` worker count (default `1`; increase based on host CPU) |
+| `Transcoding.SpatialMPVArgs` | `ND_TRANSCODING_SPATIALMPVARGS` | Comma-separated extra `mpv` CLI arguments (gain, head-track, rotation, etc.) |
+| `TranscodingCacheSize` | `ND_TRANSCODINGCACHESIZE` | Disk cache limit for transcoded audio and spatial fMP4 segments (`1GB`–`2GB` recommended) |
+
+* **Precedence & Clearing Note**: `ND_*` environment variables take precedence over `navidrome.toml`, so editing any non-empty value in a Docker UI and restarting applies immediately. To **completely clear** the default `SpatialMPVArgs`, clear the environment variable and also set `Transcoding.SpatialMPVArgs = ""` (or comment it out) in `/data/navidrome.toml`, since empty env vars fall back to `.toml`.
+* **Bundled HRTF Profiles (`/usr/local/bin/hrtf/`)**: Includes `D1.jochrtf`, `D2.jochrtf`, `H3.jochrtf`–`H20.jochrtf`, `HRIR_SONICOM_48000.sofa`, and `layout_64ch.json`. To use your own `.jochrtf` or `.sofa` file, place it under `/data/` and point `Transcoding.SpatialHRTF` to `/data/your-profile.jochrtf`.
+* **Automatic Cache Isolation**: Changing any spatial audio option automatically updates the cache key, so stale audio in `<CacheFolder>/transcoding/spatial` is never served.
+* **Permissions**: Ensure the container process has read access to `/music` and read/write access to `/data`.
+
+### 5. Verify Deployment
+
+Run the command below to verify `mpv-openJOC`, spatial decoder options, and the bundled HRTF directory inside the running container:
+
+```bash
+docker exec navidrome sh -c '
+which mpv ffmpeg ffprobe
+/usr/local/bin/mpv --version | head -n 2
+/usr/local/bin/mpv --list-options | grep -E "ad-joc|ad-ac4" | head -n 8
+ls -la /usr/local/bin/hrtf
+'
+```
+
+Confirming `mpv v0.41.0`, the `--ad-ac4-*` / `--ad-joc-*` options, and the `.jochrtf` files indicates the container is ready.
+
+### 6. Client Usage Notes
+
+* **WebUI & Mobile Clients (iOS / Android)**: Open `http://<server-ip>:4533`, create your admin account, and wait for the initial scan. AC-3 JOC, AC-4 A-JOC, and AC-4 IMS tracks are automatically rendered to seekable 2ch/48kHz binaural fMP4 by backend `mpv-openJOC`, while MV videos direct-play as `raw`.
+* **Feishin Desktop / Native `mpv` Clients**: Connect directly to `http://<server-ip>:4533`. Native spatial clients automatically receive unmodified raw bitstreams for local decoding and 3D visualization, along with bilingual word-synced ELRC lyrics.
+* **Amcfy Music / DS Cloud & Subsonic Clients**: Connect with your server URL and credentials to automatically receive client-tailored bilingual lyrics and per-track embedded cover art.
+* **Standalone Deployment**: Because this custom image already integrates full backend spatial rendering, connect clients directly to port `4533` without stacking an external spatial proxy in front of it.
+
+---
+
 ## 1. Cross-Client Bilingual Word-Synced Lyrics
 
 ### Request Routing & Conversion Flow

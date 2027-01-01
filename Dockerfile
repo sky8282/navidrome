@@ -261,6 +261,14 @@ ENV ND_MUSICFOLDER=/music
 ENV ND_DATAFOLDER=/data
 ENV ND_CONFIGFILE=/data/navidrome.toml
 ENV ND_PORT=4533
+ENV ND_TRANSCODING_SPATIALENABLED=true
+ENV ND_TRANSCODING_SPATIALOUTPUT=binaural
+ENV ND_TRANSCODING_SPATIALENGINE=auto
+ENV ND_TRANSCODING_SPATIALMODE=mid
+ENV ND_TRANSCODING_SPATIALHRTF=/usr/local/bin/hrtf/D2.jochrtf
+ENV ND_TRANSCODING_SPATIALDIALOGUEENHANCEMENT=0
+ENV ND_TRANSCODING_SPATIALWORKERS=1
+ENV ND_TRANSCODING_SPATIALMPVARGS="--ad-joc-output=binaural,--ad-joc-engine=legacy,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=legacy,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
 RUN touch /.nddockerenv
 
 EXPOSE ${ND_PORT}
