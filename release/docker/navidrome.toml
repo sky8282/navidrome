@@ -15,7 +15,7 @@ ADDRESS = "0.0.0.0"
 PORT = "4533"
 DEFAULTLANGUAGE = "zh-Hans"           # UI 默认语言
 FFmpegPath = "/usr/bin/ffmpeg"        # 容器内 Alpine 默认 ffmpeg 路径
-MPVPath = "/usr/bin/mpv"              # 容器内 Alpine 默认 mpv 路径
+MPVPath = "/usr/local/bin/mpv"              # 容器内 Alpine 默认 mpv 路径
 #MPVCMDTEMPLATE = ""                  # 如需自定义 mpv 调用参数再取消注释
 
 #COVERJPEGQUALITY = 50                # 为调整大小的封面艺术图像设置 JPEG 质量百分比

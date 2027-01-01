@@ -442,7 +442,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       IS_LINUX: ${{ startsWith(matrix.platform, 'linux/') && 'true' || 'false' }}
-      IS_ARMV5: ${{ matrix.platform == 'linux/arm/v5' && 'true' || 'false' }}
+      IS_DOCKER_PLATFORM: ${{ (matrix.platform == 'linux/amd64' || matrix.platform == 'linux/arm64') && 'true' || 'false' }}
       SHOULD_BUILD_BINARIES: ${{ inputs.publish_release == true && inputs.docker_only != true && 'true' || 'false' }}
       SHOULD_PUSH_DOCKER: ${{ needs.check-push-enabled.outputs.any_docker_enabled == 'true' && 'true' || 'false' }}
       DOCKER_BUILD_SUMMARY: false
@@ -503,7 +503,7 @@ jobs:
 
       - name: Build and push image by digest
         id: push-image
-        if: env.SHOULD_PUSH_DOCKER == 'true' && env.IS_LINUX == 'true' && env.IS_ARMV5 == 'false'
+        if: env.SHOULD_PUSH_DOCKER == 'true' && env.IS_DOCKER_PLATFORM == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -517,12 +517,16 @@ jobs:
           build-args: |
             GIT_SHA=${{ env.GIT_SHA }}
             GIT_TAG=${{ env.GIT_TAG }}
+            MPV_REPO=sky8282/mpv-openJOC
+            MPV_VERSION=latest
+          secrets: |
+            github_token=${{ secrets.GITHUB_TOKEN }}
           outputs: |
             ${{ needs.check-push-enabled.outputs.ghcr_enabled == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.check-push-enabled.outputs.ghcr_image) || '' }}
             ${{ needs.check-push-enabled.outputs.dockerhub_enabled == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.check-push-enabled.outputs.dockerhub_repo) || '' }}
 
       - name: Export digest
-        if: env.SHOULD_PUSH_DOCKER == 'true' && env.IS_LINUX == 'true' && env.IS_ARMV5 == 'false'
+        if: env.SHOULD_PUSH_DOCKER == 'true' && env.IS_DOCKER_PLATFORM == 'true'
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.push-image.outputs.digest }}"
@@ -535,7 +539,7 @@ jobs:
 
       - name: Upload digest
         uses: actions/upload-artifact@v7
-        if: env.SHOULD_PUSH_DOCKER == 'true' && env.IS_LINUX == 'true' && env.IS_ARMV5 == 'false'
+        if: env.SHOULD_PUSH_DOCKER == 'true' && env.IS_DOCKER_PLATFORM == 'true'
         with:
           name: digests-${{ env.PLATFORM }}
           path: /tmp/digests/*

@@ -41,15 +41,13 @@ RUN npm run build -- --outDir=/build
 FROM scratch AS ui-bundle
 COPY --from=ui /build /build
 
-########################################################################################################################
-### Build Navidrome binary for Docker image (dynamic musl, enables native libwebp via dlopen)
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build-alpine
+FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS build-debian
 COPY --from=xx / /
 
 ARG TARGETPLATFORM
 
-RUN apk add --no-cache clang lld file git
-RUN xx-apk add --no-cache gcc musl-dev zlib-dev
+RUN apt-get update && apt-get install -y --no-install-recommends clang lld file git
+RUN xx-apt install -y binutils gcc g++ libc6-dev zlib1g-dev
 RUN xx-verify --setup
 
 WORKDIR /workspace
@@ -69,17 +67,16 @@ RUN --mount=type=bind,source=. \
     set -e
     xx-go --wrap
     export CGO_ENABLED=1
+    export CC=$(xx-info)-gcc
+    export CXX=$(xx-info)-g++
     BUILD_TAGS=$(./release/build-tags.sh)
-    # -latomic is required on 32-bit arm (arm/v6, arm/v7) so SQLite's 64-bit atomics resolve.
     go build -tags="${BUILD_TAGS}" -ldflags="-w -s \
         -linkmode=external -extldflags '-latomic' \
         -X github.com/navidrome/navidrome/consts.gitSha=${GIT_SHA} \
         -X github.com/navidrome/navidrome/consts.gitTag=${GIT_TAG}" \
         -o /out/navidrome .
-    # Fail the build if native libwebp (purego) leaked into a 32-bit binary (issue #5738).
     ./release/verify-binary.sh /out/navidrome
-    # Fail the build if the binary is accidentally statically linked: dlopen (and
-    # therefore native libwebp detection) only works with a dynamic interpreter.
+    xx-verify /out/navidrome
     file /out/navidrome | grep -q "dynamically linked" || { echo "ERROR: /out/navidrome is not dynamically linked"; file /out/navidrome; exit 1; }
 EOT
 
@@ -167,55 +164,77 @@ RUN xx-verify $([ "$(xx-info os)" = "freebsd" ] || echo --static) /out/navidrome
 FROM scratch AS binary
 COPY --from=build /out /
 
-########################################################################################################################
-### Build no-op stubs for mpv's video-output libraries
-# mpv links libEGL/libgbm for video output only; Navidrome drives it headless, for audio.
-# Real mesa pulls in LLVM + gallium (+218MB uncompressed), so ship stubs it never calls.
-FROM --platform=$BUILDPLATFORM alpine:3.22 AS mpv-stubs
-COPY --from=xx / /
-RUN apk add --no-cache clang lld binutils mesa-egl mesa-gbm
-ARG TARGETPLATFORM
-RUN xx-apk add --no-cache musl-dev
-RUN <<EOT
-    set -e
-    mkdir -p /out
-    for so in libEGL.so.1 libgbm.so.1; do
-        readelf -sW /usr/lib/$so \
-            | awk '$5 == "GLOBAL" && $7 != "UND" { print $8 }' \
-            | sed 's/@.*//' \
-            | grep -vE '^(_init|_fini|_edata|_end|__bss_start|_GLOBAL_OFFSET_TABLE_)$' \
-            | sort -u \
-            | awk '{ print "void " $1 "(void) {}" }' > /tmp/stub.c
-        test -s /tmp/stub.c
-        xx-clang -shared -nostdlib -fPIC -Wl,-soname,$so -o /out/$so /tmp/stub.c
-        xx-verify /out/$so
-    done
-EOT
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS mpv-openjoc
+ARG TARGETARCH
+ARG MPV_REPO=sky8282/mpv-openJOC
+ARG MPV_VERSION=latest
 
-########################################################################################################################
-### Build Final Image
-FROM alpine:3.22 AS final
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    mkdir -p /out/hrtf; \
+    ARCH="${TARGETARCH:-amd64}"; \
+    case "${ARCH}" in \
+      amd64) MPV_ASSET="mpv-linux-x64.tar.gz" ;; \
+      arm64) MPV_ASSET="mpv-linux-arm64.tar.gz" ;; \
+      *) echo "unsupported arch: ${ARCH}" >&2; exit 1 ;; \
+    esac; \
+    if [ "${MPV_VERSION}" = "latest" ]; then \
+      ASSET_URL="https://github.com/${MPV_REPO}/releases/latest/download/${MPV_ASSET}"; \
+    else \
+      ASSET_URL="https://github.com/${MPV_REPO}/releases/download/${MPV_VERSION}/${MPV_ASSET}"; \
+    fi; \
+    TMPDIR="$(mktemp -d)"; \
+    mkdir -p "${TMPDIR}/ext"; \
+    curl -fsSL -o "${TMPDIR}/${MPV_ASSET}" "${ASSET_URL}"; \
+    tar -xzf "${TMPDIR}/${MPV_ASSET}" -C "${TMPDIR}/ext"; \
+    MPV_BIN="$(find "${TMPDIR}/ext" -type f -name 'mpv' | head -n 1 || true)"; \
+    if [ -z "${MPV_BIN}" ]; then \
+      echo "mpv binary not found in ${MPV_ASSET}" >&2; \
+      find "${TMPDIR}/ext" -maxdepth 3 >&2; \
+      exit 1; \
+    fi; \
+    install -m 0755 "${MPV_BIN}" /out/mpv; \
+    HRTF_DIR="$(find "${TMPDIR}/ext" -type d -name 'hrtf' | head -n 1 || true)"; \
+    if [ -n "${HRTF_DIR}" ]; then \
+      cp -a "${HRTF_DIR}/." /out/hrtf/; \
+    fi; \
+    find "${TMPDIR}/ext" -type f \( -name '*.jochrtf' -o -name '*.sofa' \) -not -path '*/hrtf/*' -exec cp -f {} /out/hrtf/ \; ; \
+    rm -rf "${TMPDIR}"
+
+FROM debian:trixie-slim AS final
 LABEL maintainer="deluan@navidrome.org"
 LABEL org.opencontainers.image.source="https://github.com/sky8282/navidrome"
 
-# Install runtime dependencies
-# - libwebp + symlinks: enables native WebP encoding via purego/dlopen
-# The mesa/LLVM stack mpv pulls in for video output is dropped in this same layer,
-# otherwise the deleted bytes still ship in the image.
-RUN apk add -U --no-cache curl ffmpeg mpv sqlite libwebp libwebpdemux libwebpmux && \
-    for lib in libwebp libwebpdemux libwebpmux; do \
-        target=$(ls /usr/lib/$lib.so.* 2>/dev/null | head -1) && \
-        [ -n "$target" ] && ln -sf "$target" /usr/lib/$lib.so; \
-    done && \
-    rm -rf /usr/lib/gallium-pipe /usr/lib/dri \
-        /usr/lib/libEGL.so* /usr/lib/libgbm.so* /usr/lib/libgallium*.so /usr/lib/libLLVM.so* \
-        /usr/lib/libGL.so* /usr/lib/libGLESv2.so* /usr/lib/libglapi.so*
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    ffmpeg \
+    libatomic1 \
+    libwebp7 \
+    libwebpdemux2 \
+    libwebpmux3 \
+    sqlite3 \
+    tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /usr/local/bin/hrtf \
+    && for lib in libwebp libwebpdemux libwebpmux; do \
+        target=$(ls /usr/lib/*-linux-gnu/${lib}.so.* 2>/dev/null | head -1) && \
+        [ -n "$target" ] && ln -sf "$target" "$(dirname "$target")/${lib}.so"; \
+    done
 
-COPY --from=mpv-stubs /out/ /usr/lib/
-RUN mpv --no-video --ao=null --version > /dev/null
+COPY --from=mpv-openjoc /out/mpv /usr/local/bin/mpv
+COPY --from=mpv-openjoc /out/hrtf/ /usr/local/bin/hrtf/
 
-# Copy navidrome binary (musl build for Docker, enables native libwebp) and default config
-COPY --from=build-alpine /out/navidrome /app/
+RUN chmod 0755 /usr/local/bin/mpv \
+    && (/usr/local/bin/mpv --no-video --ao=null --version >/dev/null || { echo "=== arch: $(uname -m) ==="; ldd /usr/local/bin/mpv || true; exit 1; }) \
+    && /usr/local/bin/mpv --list-options | grep -q 'ad-ac4-output' \
+    && /usr/local/bin/mpv --list-options | grep -q 'ad-joc'
+
+COPY --from=build-debian /out/navidrome /app/
 COPY release/docker/navidrome.toml /app/navidrome.toml.default
 
 # Auto-copy default config to ND_CONFIGFILE on first start if missing

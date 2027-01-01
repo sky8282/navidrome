@@ -22,7 +22,7 @@ Transcoding.SpatialMode = "mid"
 Transcoding.SpatialHRTF = "hrtf/D2.jochrtf"
 Transcoding.SpatialDialogueEnhancement = 0
 Transcoding.SpatialWorkers = 2        # mpv 进程数
-Transcoding.SpatialMPVArgs = "--ad-joc-output=binaural,--ad-joc-engine=openjoc,--ad-joc-layout=9.1.4,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=openjoc,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
+Transcoding.SpatialMPVArgs = "--ad-joc-output=binaural,--ad-joc-engine=legacy,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=legacy,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
 
 
 CONFIGFILE = "./navidrome.toml"       # 配置文件
